@@ -27,6 +27,7 @@ public class SettingsProvider extends ContentProvider {
         add(cursor, ModuleSettings.KEY_BUBBLE_BROADCAST_ENABLED, prefs.getBoolean(ModuleSettings.KEY_BUBBLE_BROADCAST_ENABLED, true));
         add(cursor, ModuleSettings.KEY_POSITION_MODE, prefs.getInt(ModuleSettings.KEY_POSITION_MODE, 0));
         add(cursor, ModuleSettings.KEY_LANDSCAPE_BUBBLE_ENABLED, prefs.getBoolean(ModuleSettings.KEY_LANDSCAPE_BUBBLE_ENABLED, true));
+        add(cursor, ModuleSettings.KEY_BACK_COLLAPSE_ENABLED, prefs.getBoolean(ModuleSettings.KEY_BACK_COLLAPSE_ENABLED, true));
         add(cursor, ModuleSettings.KEY_RADIAL_GESTURE_ENABLED, prefs.getBoolean(ModuleSettings.KEY_RADIAL_GESTURE_ENABLED, true));
         add(cursor, ModuleSettings.KEY_RADIAL_AREA_X, prefs.getInt(ModuleSettings.KEY_RADIAL_AREA_X, 91));
         add(cursor, ModuleSettings.KEY_RADIAL_AREA_Y, prefs.getInt(ModuleSettings.KEY_RADIAL_AREA_Y, 95));
