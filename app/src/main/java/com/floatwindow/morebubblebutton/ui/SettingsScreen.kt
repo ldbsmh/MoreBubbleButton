@@ -29,7 +29,6 @@ fun SettingsScreen() {
     var systemUiBubbleEnabled by remember { mutableStateOf(ModuleSettings.isSystemUiBubbleEnabled(ctx)) }
     var broadcastEnabled by remember { mutableStateOf(ModuleSettings.isBubbleBroadcastEnabled(ctx)) }
     var landscapeBubbleEnabled by remember { mutableStateOf(ModuleSettings.isLandscapeBubbleEnabled(ctx)) }
-    var backCollapseEnabled by remember { mutableStateOf(ModuleSettings.isBackCollapseEnabled(ctx)) }
     var radialEnabled by remember { mutableStateOf(ModuleSettings.isRadialGestureEnabled(ctx)) }
     var radialX by remember { mutableFloatStateOf(ModuleSettings.getRadialAreaX(ctx).toFloat()) }
     var radialY by remember { mutableFloatStateOf(ModuleSettings.getRadialAreaY(ctx).toFloat()) }
@@ -104,16 +103,6 @@ fun SettingsScreen() {
                     onCheckedChange = {
                         landscapeBubbleEnabled = it
                         ModuleSettings.setLandscapeBubbleEnabled(ctx, it)
-                    }
-                )
-                HorizontalDivider()
-                SwitchPreferenceRow(
-                    title = "根页面返回贴边收起",
-                    subtitle = "气泡内退到根页面再返回时收起贴边而不是退出应用（需在 LSPosed 作用域勾选「系统框架」/android 并重启）",
-                    checked = backCollapseEnabled,
-                    onCheckedChange = {
-                        backCollapseEnabled = it
-                        ModuleSettings.setBackCollapseEnabled(ctx, it)
                     }
                 )
                 HorizontalDivider()

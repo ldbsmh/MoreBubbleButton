@@ -25,8 +25,6 @@ public class ModuleSettings {
     public static final String KEY_EXTERNAL_TRIGGER_ENABLED = "external_trigger_enabled";
     /** 横屏适配：气泡内是横屏应用时，把气泡窗口比例和方向判断按横屏排版 */
     public static final String KEY_LANDSCAPE_BUBBLE_ENABLED = "landscape_bubble_enabled";
-    /** 根页面返回贴边收起：拦截气泡根 Activity 的 finish 改收起（需 android 作用域） */
-    public static final String KEY_BACK_COLLAPSE_ENABLED = "back_collapse_enabled";
     /** 底角上滑轮盘（移植自 Z-Flow2）：开关 */
     public static final String KEY_RADIAL_GESTURE_ENABLED = "radial_gesture_enabled";
     /** 轮盘触发区：中心点（横/纵）+ 宽/高，都是屏幕百分比；另有镜像开关 */
@@ -39,7 +37,7 @@ public class ModuleSettings {
     public static final String KEY_RADIAL_APPS = "radial_apps";
     private static final String TAG = "MoreBubbleModule";
     private static final Uri SETTINGS_URI = SettingsProvider.CONTENT_URI;
-    /** 成功缓存时长：开关变更最多延迟这么久生效（BackCollapse 有上报捎带的即时同步，不受影响）。 */
+    /** 成功缓存时长：开关变更最多延迟这么久生效。 */
     private static final long REMOTE_CACHE_MS = 5_000L;
     /**
      * 失败负缓存时长。真机日志（2026-12-28）显示：开机未解锁时 Provider 查不到、
@@ -220,14 +218,6 @@ public class ModuleSettings {
     }
     public static void setLandscapeBubbleEnabled(Context ctx, boolean v) {
         getPrefs(ctx).edit().putBoolean(KEY_LANDSCAPE_BUBBLE_ENABLED, v).apply();
-    }
-
-    /** 根页面返回贴边收起开关（默认开） */
-    public static boolean isBackCollapseEnabled(Context ctx) {
-        return getBoolean(ctx, KEY_BACK_COLLAPSE_ENABLED, true);
-    }
-    public static void setBackCollapseEnabled(Context ctx, boolean v) {
-        getPrefs(ctx).edit().putBoolean(KEY_BACK_COLLAPSE_ENABLED, v).apply();
     }
 
     // ===== 底角上滑轮盘（移植自 Z-Flow2） =====
