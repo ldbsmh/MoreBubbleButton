@@ -4,6 +4,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.UserManager;
+import android.util.Log;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -35,10 +37,21 @@ public class ModuleSettings {
     public static final String KEY_RADIAL_AREA_MIRROR = "radial_area_mirror";
     /** 轮盘应用名单：每行一个 `packageName|userId`，顺序即显示顺序 */
     public static final String KEY_RADIAL_APPS = "radial_apps";
+    private static final String TAG = "MoreBubbleModule";
     private static final Uri SETTINGS_URI = SettingsProvider.CONTENT_URI;
-    private static final long REMOTE_CACHE_MS = 250L;
+    /** 成功缓存时长：开关变更最多延迟这么久生效（BackCollapse 有上报捎带的即时同步，不受影响）。 */
+    private static final long REMOTE_CACHE_MS = 5_000L;
+    /**
+     * 失败负缓存时长。真机日志（2026-12-28）显示：开机未解锁时 Provider 查不到、
+     * 解锁后 Thanox 在 system_server 里也解析不到，每次调用都重新 query 会每约
+     * 3 秒刷一条系统警告并反复唤醒。失败后 30 秒内直接用旧缓存/默认值，不再重试。
+     */
+    private static final long REMOTE_NEGATIVE_CACHE_MS = 30_000L;
     private static volatile long sRemoteCacheAt;
     private static volatile Map<String, String> sRemoteCache;
+    private static volatile long sRemoteFailAt;
+    /** 上次远程读取状态（0=未知 1=成功 2=失败 3=用户未解锁），只在变化时打一条日志。 */
+    private static volatile int sRemoteState;
 
     private static SharedPreferences getPrefs(Context ctx) {
         return ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
@@ -48,15 +61,45 @@ public class ModuleSettings {
         return "com.floatwindow.morebubblebutton".equals(ctx.getApplicationContext().getPackageName());
     }
 
-    private static Map<String, String> getRemoteSettings(Context ctx) {
+    private static void noteRemoteState(int state, String detail) {
+        if (sRemoteState == state) return;
+        sRemoteState = state;
+        Log.i(TAG, "settings: remote " + detail);
+    }
+
+    private static boolean isUserUnlocked(Context ctx) {
+        try {
+            UserManager um = ctx.getSystemService(UserManager.class);
+            // 拿不到 UserManager 时按已解锁处理，query 失败自有负缓存兜底。
+            return um == null || um.isUserUnlocked();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private static synchronized Map<String, String> getRemoteSettings(Context ctx) {
         if (isModuleContext(ctx)) return null;
         long now = android.os.SystemClock.uptimeMillis();
         Map<String, String> cached = sRemoteCache;
         if (cached != null && now - sRemoteCacheAt < REMOTE_CACHE_MS) return cached;
+        // 失败负缓存期内不重试，避免 Provider 不可达时反复 query 刷屏/唤醒。
+        if (sRemoteFailAt != 0 && now - sRemoteFailAt < REMOTE_NEGATIVE_CACHE_MS) {
+            return cached;
+        }
+        // 用户未解锁时 Provider 必然查不到（user not unlocked），直接走负缓存节奏。
+        if (!isUserUnlocked(ctx)) {
+            sRemoteFailAt = now;
+            noteRemoteState(3, "skipped, user not unlocked (negative cache 30s)");
+            return cached;
+        }
         Cursor cursor = null;
         try {
             cursor = ctx.getContentResolver().query(SETTINGS_URI, null, null, null, null);
-            if (cursor == null) return cached;
+            if (cursor == null) {
+                sRemoteFailAt = now;
+                noteRemoteState(2, "query returned null cursor (negative cache 30s)");
+                return cached;
+            }
             Map<String, String> map = new HashMap<>();
             int keyIndex = cursor.getColumnIndex("key");
             int valueIndex = cursor.getColumnIndex("value");
@@ -65,8 +108,12 @@ public class ModuleSettings {
             }
             sRemoteCache = map;
             sRemoteCacheAt = now;
+            sRemoteFailAt = 0;
+            noteRemoteState(1, "query ok");
             return map;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            sRemoteFailAt = now;
+            noteRemoteState(2, "query failed: " + t.getMessage() + " (negative cache 30s)");
             return cached;
         } finally {
             if (cursor != null) cursor.close();
@@ -76,6 +123,8 @@ public class ModuleSettings {
     public static void invalidateRemoteCache() {
         sRemoteCacheAt = 0;
         sRemoteCache = null;
+        sRemoteFailAt = 0;
+        sRemoteState = 0;
     }
 
     private static boolean getBoolean(Context ctx, String key, boolean defValue) {
