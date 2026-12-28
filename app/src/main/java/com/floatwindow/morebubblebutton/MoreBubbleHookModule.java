@@ -35,7 +35,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam;
 public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     /** 编译标记：日志里能直接看出跑的是哪一版 */
-    private static final String BUILD_TAG = "v1.58";
+    private static final String BUILD_TAG = "v1.59";
     private Object recentsViewInstance;
     private View bubbleButton;
     /** 第二行模式的容器（null = 跟随原按钮） */
@@ -64,90 +64,7 @@ public class MoreBubbleHookModule extends XposedModule {
             if (!param.isFirstPackage()) return;
             ClassLoader cl = param.getDefaultClassLoader();
             hookSystemUi(cl);
-        } else if ("android".equals(pkg)) {
-            // system_server：根页面返回贴边收起需要在这里拦截根 Activity 的 finish。
-            // 只在首次加载时 hook，失败只打日志，绝不能影响 system_server 启动。
-            if (!param.isFirstPackage()) return;
-            hookSystemServer(param.getDefaultClassLoader());
         }
-    }
-
-    /**
-     * system_server 侧 hook（根页面返回贴边收起，判定与广播在 BackCollapseBridge）：
-     * <ul>
-     *   <li>BackNavigationController.startBackNavigation 全部重载：记录返回手势时间；</li>
-     *   <li>PhoneWindowManager.interceptKeyBeforeDispatching：记录返回键时间（按钮导航）；</li>
-     *   <li>ActivityRecord.finishIfPossible 全部重载：气泡根 Activity 在返回后
-     *       app-request finish 时中止 finish，改让 SystemUI 收起贴边。</li>
-     * </ul>
-     * 任一类/方法找不到只打日志，不影响其余 hook，更不能拖垮 system_server。
-     */
-    private void hookSystemServer(ClassLoader cl) {
-        xlog("back-collapse: hooking system_server...");
-        try {
-            Class<?> backNavCls = cl.loadClass("com.android.server.wm.BackNavigationController");
-            int hooked = 0;
-            for (Method m : backNavCls.getDeclaredMethods()) {
-                if (!"startBackNavigation".equals(m.getName())) continue;
-                m.setAccessible(true);
-                hook(m).intercept(chain -> {
-                    BackCollapseBridge.noteBackGesture("gesture");
-                    return chain.proceed();
-                });
-                hooked++;
-            }
-            xlog("back-collapse: hooked BackNavigationController.startBackNavigation x" + hooked);
-        } catch (Throwable t) {
-            xlog("back-collapse: hook startBackNavigation failed: " + t);
-        }
-        try {
-            Class<?> pwmCls = cl.loadClass("com.android.server.policy.PhoneWindowManager");
-            int hooked = 0;
-            for (Method m : pwmCls.getDeclaredMethods()) {
-                if (!"interceptKeyBeforeDispatching".equals(m.getName())) continue;
-                m.setAccessible(true);
-                hook(m).intercept(chain -> {
-                    for (Object arg : chain.getArgs()) {
-                        BackCollapseBridge.noteBackKeyEvent(arg);
-                    }
-                    return chain.proceed();
-                });
-                hooked++;
-            }
-            xlog("back-collapse: hooked PhoneWindowManager.interceptKeyBeforeDispatching x" + hooked);
-        } catch (Throwable t) {
-            xlog("back-collapse: hook interceptKeyBeforeDispatching failed: " + t);
-        }
-        try {
-            Class<?> recordCls = cl.loadClass("com.android.server.wm.ActivityRecord");
-            int hooked = 0;
-            for (Method m : recordCls.getDeclaredMethods()) {
-                if (!"finishIfPossible".equals(m.getName())) continue;
-                m.setAccessible(true);
-                final Class<?> returnType = m.getReturnType();
-                hook(m).intercept(chain -> {
-                    int taskId = BackCollapseBridge.evaluateFinish(
-                            chain.getThisObject(), chain.getArgs());
-                    if (taskId >= 0 && BackCollapseBridge.sendCollapseBroadcast(taskId)) {
-                        BackCollapseBridge.consumeBackMark();
-                        xlog("back-collapse: finish intercepted taskId=" + taskId
-                                + ", bubble will collapse to edge");
-                        // 与「finish 请求未执行」一致的返回值：
-                        // int 是 @FinishRequest 的 FINISH_RESULT_CANCELLED(=0，
-                        // AOSP ActivityRecord 常量)；boolean 是 false。
-                        if (returnType == boolean.class) return false;
-                        if (returnType == int.class) return 0;
-                        return null;
-                    }
-                    return chain.proceed();
-                });
-                hooked++;
-            }
-            xlog("back-collapse: hooked ActivityRecord.finishIfPossible x" + hooked);
-        } catch (Throwable t) {
-            xlog("back-collapse: hook finishIfPossible failed: " + t);
-        }
-        BackCollapseBridge.ensureRegisterReceiver();
     }
 
     private ClassLoader mSystemUiClassLoader;
@@ -367,8 +284,6 @@ public class MoreBubbleHookModule extends XposedModule {
             Class<?> bevCls = cl.loadClass("com.android.wm.shell.bubbles.BubbleExpandedView");
             hook(bevCls.getMethod("updateManageButtonIfExists")).intercept(chain -> {
                 Object result = chain.proceed();
-                // 根页面返回贴边：捕获 expandedView 并把气泡 taskId 上报 system_server。
-                BackCollapseBridge.captureExpandedView(chain.getThisObject());
                 try {
                     java.lang.reflect.Field f = bevCls.getDeclaredField("mManageButton");
                     f.setAccessible(true);
@@ -441,8 +356,6 @@ public class MoreBubbleHookModule extends XposedModule {
                         Context appCtx = arg0 instanceof Context ? (Context) arg0 : null;
                         if (appCtx != null) sSystemUiContext = appCtx;
                         BubbleBroadcastBridge.attach(appCtx, self);
-                        // 独立于气泡广播开关：根页面返回贴边的收起接收器。
-                        BackCollapseBridge.attachSystemUi(appCtx, self);
                     } catch (Throwable t) { Log.w(TAG, "attach bridge: " + t.getMessage()); }
                     return result;
                 });
@@ -1180,26 +1093,8 @@ public class MoreBubbleHookModule extends XposedModule {
         return null;
     }
 
-    /** expandedView 拿不到时的备用收起：经 BubblesManager 反射链到 BubbleController。 */
-    static void collapseViaBubblesManager(Object bubblesManager) {
-        try {
-            Object bubblesImpl = getFieldSystemUi(bubblesManager, "mBubbles");
-            Object controller = bubblesImpl != null ? getFieldSystemUi(bubblesImpl, "this$0") : null;
-            Method collapse = controller != null
-                    ? findMethodSystemUi(controller.getClass(), "collapseStack") : null;
-            if (collapse != null) {
-                collapse.invoke(controller);
-                xlog("back-collapse: collapse stack invoked via BubblesManager");
-                return;
-            }
-            xlog("back-collapse: collapseStack not found via BubblesManager");
-        } catch (Throwable t) {
-            xlog("back-collapse: collapse via BubblesManager failed: " + t);
-        }
-    }
-
     /** Legacy collapse helper retained for non-button callers. */
-    static void collapseBubbleExpandedView(Object expandedView) {
+    private static void collapseBubbleExpandedView(Object expandedView) {
         // 收起小窗 = BubbleData.setExpanded(false)：把展开的小窗收回到贴边气泡列表。
         // BubbleStackView 在 Android 17 并没有直接的 mBubbleController 字段，改为用
         // expandedView.mStackView.mBubbleData 这个在 smali 里确认存在的字段，直接调
