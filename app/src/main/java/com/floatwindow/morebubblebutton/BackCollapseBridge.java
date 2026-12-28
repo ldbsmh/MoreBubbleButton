@@ -14,8 +14,10 @@ import android.view.View;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -307,8 +309,14 @@ public final class BackCollapseBridge {
     private static volatile int sLastRegisteredTaskId = -1;
     private static volatile long sLastRegisteredAt;
     private static volatile Boolean sLastRegisteredEnabled;
-    /** capture 失败日志去重键：同一 expandedView + 同一失败原因只打一次。 */
-    private static volatile String sLastCaptureFailKey;
+    /**
+     * taskId 重试链：updateManageButtonIfExists 在任务创建/attach 之前就被调用，
+     * 那时 mBubble.mTaskId 还是 INVALID、controller.mTaskInfo 还是 null（1.57 真机
+     * 日志实证），必须延迟重读。同一 expandedView 只允许一条链，成功/超时后移除。
+     */
+    private static final long[] TASK_ID_RETRY_DELAYS_MS = {300L, 800L, 1500L, 3000L, 5000L};
+    private static final Map<Object, Object> sRetryChains =
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     /** BubblesManager 构造后调用：存 manager 弱引用并注册收起接收器（幂等）。 */
     static void attachSystemUi(Context ctx, Object bubblesManager) {
@@ -326,28 +334,33 @@ public final class BackCollapseBridge {
 
     /**
      * updateManageButtonIfExists 后调用：捕获 expandedView 并上报气泡 taskId。
-     * 拿不到 taskId 就跳过上报（失败日志去重），不影响底栏按钮原有逻辑。
      *
      * <p>taskId 不在 BubbleExpandedView 上（真机 SystemUI APK 实证无 mTaskId 字段），
-     * 在 Bubble.mTaskId 上，经 expandedView.mBubble 读。
+     * 在 Bubble.mTaskId 上，经 expandedView.mBubble 读。overflow drawer 的
+     * expandedView 没有 mBubble，属正常，静默跳过。
+     *
+     * <p>捕获时机通常早于任务创建：mBubble 在、但 mTaskId 还是 INVALID、
+     * mTaskInfo 还是 null。此时安排延迟重试链重读，拿到有效 taskId 立即上报。
      */
     static void captureExpandedView(Object expandedView) {
         if (expandedView == null) return;
         sExpandedViewRef = new WeakReference<>(expandedView);
+        if (readField(expandedView, "mBubble") == null) return;
+        if (tryRegisterBubbleTask(expandedView) > 0) return;
+        startTaskIdRetryChain(expandedView);
+    }
+
+    /**
+     * 尝试读 taskId 并上报。成功（含 30 秒去重命中）返回 taskId，失败返回 -1，
+     * 不打失败日志（由重试链统一打首次/最终失败）。
+     */
+    private static int tryRegisterBubbleTask(Object expandedView) {
         try {
             int taskId = readBubbleTaskId(expandedView);
-            if (taskId <= 0) {
-                String key = System.identityHashCode(expandedView) + ":" + sLastTaskIdFailReason;
-                if (!key.equals(sLastCaptureFailKey)) {
-                    sLastCaptureFailKey = key;
-                    blog("capture expandedView: taskId unavailable (" + sLastTaskIdFailReason + ")");
-                }
-                return;
-            }
-            sLastCaptureFailKey = null;
-            if (!(expandedView instanceof View)) return;
+            if (taskId <= 0) return -1;
+            if (!(expandedView instanceof View)) return -1;
             Context ctx = ((View) expandedView).getContext();
-            if (ctx == null) return;
+            if (ctx == null) return -1;
             boolean enabled = ModuleSettings.isBackCollapseEnabled(ctx);
             long now = SystemClock.uptimeMillis();
             // 开关变化时绕过去重，尽快把新值同步给 system_server，
@@ -355,7 +368,7 @@ public final class BackCollapseBridge {
             if (taskId == sLastRegisteredTaskId
                     && Boolean.valueOf(enabled).equals(sLastRegisteredEnabled)
                     && now - sLastRegisteredAt < REGISTER_DEDUPE_MS) {
-                return;
+                return taskId;
             }
             String pkg = readBubblePackage(expandedView);
             Intent intent = new Intent(ACTION_REGISTER_BUBBLE_TASK);
@@ -368,12 +381,55 @@ public final class BackCollapseBridge {
             sLastRegisteredAt = now;
             sLastRegisteredEnabled = enabled;
             blog("register broadcast sent taskId=" + taskId + " pkg=" + pkg);
+            return taskId;
         } catch (Throwable t) {
-            String key = System.identityHashCode(expandedView) + ":exception:" + t;
-            if (!key.equals(sLastCaptureFailKey)) {
-                sLastCaptureFailKey = key;
-                blog("capture expandedView failed: " + t);
+            sLastTaskIdFailReason = "exception: " + t;
+            return -1;
+        }
+    }
+
+    /** 同一 expandedView 只起一条重试链；首次失败打一条日志。 */
+    private static void startTaskIdRetryChain(Object expandedView) {
+        Object token = new Object();
+        synchronized (sRetryChains) {
+            if (sRetryChains.containsKey(expandedView)) return;
+            sRetryChains.put(expandedView, token);
+        }
+        blog("capture expandedView: taskId unavailable (" + sLastTaskIdFailReason
+                + "), will retry");
+        for (int i = 0; i < TASK_ID_RETRY_DELAYS_MS.length; i++) {
+            final boolean last = i == TASK_ID_RETRY_DELAYS_MS.length - 1;
+            Runnable step = () -> {
+                synchronized (sRetryChains) {
+                    if (sRetryChains.get(expandedView) != token) return;
+                }
+                if (readField(expandedView, "mBubble") == null) {
+                    // 气泡已被移除/复用为 overflow，静默结束链。
+                    removeRetryChain(expandedView, token);
+                    return;
+                }
+                if (tryRegisterBubbleTask(expandedView) > 0) {
+                    removeRetryChain(expandedView, token);
+                    return;
+                }
+                if (last) {
+                    removeRetryChain(expandedView, token);
+                    blog("capture expandedView: taskId still unavailable after retries ("
+                            + sLastTaskIdFailReason + ")");
+                }
+            };
+            if (expandedView instanceof View) {
+                ((View) expandedView).postDelayed(step, TASK_ID_RETRY_DELAYS_MS[i]);
+            } else {
+                new Handler(Looper.getMainLooper())
+                        .postDelayed(step, TASK_ID_RETRY_DELAYS_MS[i]);
             }
+        }
+    }
+
+    private static void removeRetryChain(Object expandedView, Object token) {
+        synchronized (sRetryChains) {
+            if (sRetryChains.get(expandedView) == token) sRetryChains.remove(expandedView);
         }
     }
 
