@@ -307,6 +307,8 @@ public final class BackCollapseBridge {
     private static volatile int sLastRegisteredTaskId = -1;
     private static volatile long sLastRegisteredAt;
     private static volatile Boolean sLastRegisteredEnabled;
+    /** capture 失败日志去重键：同一 expandedView + 同一失败原因只打一次。 */
+    private static volatile String sLastCaptureFailKey;
 
     /** BubblesManager 构造后调用：存 manager 弱引用并注册收起接收器（幂等）。 */
     static void attachSystemUi(Context ctx, Object bubblesManager) {
@@ -324,18 +326,25 @@ public final class BackCollapseBridge {
 
     /**
      * updateManageButtonIfExists 后调用：捕获 expandedView 并上报气泡 taskId。
-     * 拿不到 mTaskId 就跳过上报（打日志），不影响底栏按钮原有逻辑。
+     * 拿不到 taskId 就跳过上报（失败日志去重），不影响底栏按钮原有逻辑。
+     *
+     * <p>taskId 不在 BubbleExpandedView 上（真机 SystemUI APK 实证无 mTaskId 字段），
+     * 在 Bubble.mTaskId 上，经 expandedView.mBubble 读。
      */
     static void captureExpandedView(Object expandedView) {
         if (expandedView == null) return;
         sExpandedViewRef = new WeakReference<>(expandedView);
         try {
-            Object taskIdValue = readField(expandedView, "mTaskId");
-            if (!(taskIdValue instanceof Integer) || (Integer) taskIdValue < 0) {
-                blog("capture expandedView: mTaskId unavailable value=" + taskIdValue);
+            int taskId = readBubbleTaskId(expandedView);
+            if (taskId <= 0) {
+                String key = System.identityHashCode(expandedView) + ":" + sLastTaskIdFailReason;
+                if (!key.equals(sLastCaptureFailKey)) {
+                    sLastCaptureFailKey = key;
+                    blog("capture expandedView: taskId unavailable (" + sLastTaskIdFailReason + ")");
+                }
                 return;
             }
-            int taskId = (Integer) taskIdValue;
+            sLastCaptureFailKey = null;
             if (!(expandedView instanceof View)) return;
             Context ctx = ((View) expandedView).getContext();
             if (ctx == null) return;
@@ -360,8 +369,53 @@ public final class BackCollapseBridge {
             sLastRegisteredEnabled = enabled;
             blog("register broadcast sent taskId=" + taskId + " pkg=" + pkg);
         } catch (Throwable t) {
-            blog("capture expandedView failed: " + t);
+            String key = System.identityHashCode(expandedView) + ":exception:" + t;
+            if (!key.equals(sLastCaptureFailKey)) {
+                sLastCaptureFailKey = key;
+                blog("capture expandedView failed: " + t);
+            }
         }
+    }
+
+    /** 最近一次 readBubbleTaskId 失败原因，供去重日志用。 */
+    private static volatile String sLastTaskIdFailReason;
+
+    /**
+     * 读气泡 taskId，顺序：mBubble.mTaskId → mBubble.getTaskId() →
+     * mBubble.mBubbleTaskView.taskView 的 controller.mTaskInfo.taskId。
+     * 值 ≤0 视为无效；全失败返回 -1 并记失败原因。
+     */
+    private static int readBubbleTaskId(Object expandedView) {
+        Object bubble = readField(expandedView, "mBubble");
+        if (bubble == null) {
+            sLastTaskIdFailReason = "no mBubble";
+            return -1;
+        }
+        int taskId = asPositiveInt(readField(bubble, "mTaskId"));
+        if (taskId > 0) return taskId;
+        taskId = asPositiveInt(invokeNoArg(bubble, "getTaskId"));
+        if (taskId > 0) return taskId;
+        Object bubbleTaskView = readField(bubble, "mBubbleTaskView");
+        Object taskView = bubbleTaskView != null ? readField(bubbleTaskView, "taskView") : null;
+        Object controller = taskView != null
+                ? readField(taskView, "mTaskViewTaskController") : null;
+        if (controller == null && taskView != null) {
+            controller = readField(taskView, "mTaskViewController");
+        }
+        Object taskInfo = controller != null ? readField(controller, "mTaskInfo") : null;
+        // mTaskInfo 是 ActivityManager.RunningTaskInfo，taskId 为 public 字段。
+        taskId = asPositiveInt(readField(taskInfo, "taskId"));
+        if (taskId > 0) return taskId;
+        sLastTaskIdFailReason = "mBubble.mTaskId/getTaskId/taskInfo.taskId all unavailable"
+                + " bubbleTaskView=" + (bubbleTaskView != null)
+                + " taskView=" + (taskView != null)
+                + " controller=" + (controller != null)
+                + " taskInfo=" + (taskInfo != null);
+        return -1;
+    }
+
+    private static int asPositiveInt(Object value) {
+        return value instanceof Integer && (Integer) value > 0 ? (Integer) value : -1;
     }
 
     private static String readBubblePackage(Object expandedView) {
