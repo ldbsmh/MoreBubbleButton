@@ -35,7 +35,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam;
 public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     /** 编译标记：日志里能直接看出跑的是哪一版 */
-    private static final String BUILD_TAG = "v1.59";
+    private static final String BUILD_TAG = "v1.60";
     private Object recentsViewInstance;
     private View bubbleButton;
     /** 第二行模式的容器（null = 跟随原按钮） */
@@ -340,6 +340,47 @@ public class MoreBubbleHookModule extends XposedModule {
                 Log.w(TAG, "BubbleStackView.setExpanded(boolean) not found");
             }
         } catch (Throwable t) { Log.w(TAG, "Hook overflow plus suppression: " + t.getMessage()); }
+
+        // 9. 气泡展开时顶部应用图标闪没一两帧：BubbleStackView.addBubble 对已有
+        //    父容器的图标先 removeViewNoAnimation 再 addViewInternal 重加，触发
+        //    ExpandedAnimationController.onChildAdded 把子视图置 INVISIBLE，要等
+        //    下一帧 updateBubblePositions 才恢复 VISIBLE。内容揭示时 views-ready
+        //    回调再次 addBubble，于是图标消失一两帧（加号是 overflow 独立视图，
+        //    不受影响）。修复：addBubble 前记录图标是否已在容器中且可见，重加后
+        //    若被置 INVISIBLE 立即恢复——只对「重加」生效，新气泡首次加入仍走
+        //    官方 INVISIBLE + 路径动画，不改变入场行为。
+        try {
+            Class<?> stackCls = cl.loadClass("com.android.wm.shell.bubbles.BubbleStackView");
+            Class<?> bubbleCls = cl.loadClass("com.android.wm.shell.bubbles.Bubble");
+            Method addBubble = findMethodSystemUi(stackCls, "addBubble", bubbleCls);
+            if (addBubble != null) {
+                hook(addBubble).intercept(chain -> {
+                    View iconView = null;
+                    boolean wasAttachedVisible = false;
+                    try {
+                        Object bubble = chain.getArg(0);
+                        Object icon = bubble != null ? getField(bubble, "mIconView") : null;
+                        if (icon instanceof View) {
+                            iconView = (View) icon;
+                            wasAttachedVisible = iconView.getParent() != null
+                                    && iconView.getVisibility() == View.VISIBLE;
+                        }
+                    } catch (Throwable ignored) {}
+                    Object result = chain.proceed();
+                    try {
+                        if (wasAttachedVisible && iconView != null
+                                && iconView.getVisibility() != View.VISIBLE) {
+                            iconView.setVisibility(View.VISIBLE);
+                            xlog("icon-blink: restored icon visibility after re-add in addBubble");
+                        }
+                    } catch (Throwable ignored) {}
+                    return result;
+                });
+                Log.i(TAG, "Hooked BubbleStackView.addBubble (icon blink) OK");
+            } else {
+                Log.w(TAG, "BubbleStackView.addBubble(Bubble) not found");
+            }
+        } catch (Throwable t) { Log.w(TAG, "Hook icon blink: " + t.getMessage()); }
 
         // 外部调用入口：BubblesManager 一创建就把广播接收器挂上去。
         // 只有拿到 manager 实例才能调用 BubbleController.expandStackAndSelectAppBubble；
