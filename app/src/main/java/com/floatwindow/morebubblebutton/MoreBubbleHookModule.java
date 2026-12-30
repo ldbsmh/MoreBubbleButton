@@ -35,7 +35,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam;
 public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     /** 编译标记：日志里能直接看出跑的是哪一版 */
-    private static final String BUILD_TAG = "v1.63";
+    private static final String BUILD_TAG = "v1.64";
     private Object recentsViewInstance;
     private View bubbleButton;
     /** 第二行模式的容器（null = 跟随原按钮） */
@@ -358,6 +358,16 @@ public class MoreBubbleHookModule extends XposedModule {
             Class<?> bubbleCls = cl.loadClass("com.android.wm.shell.bubbles.Bubble");
             Method addBubble = findMethodSystemUi(stackCls, "addBubble", bubbleCls);
             if (addBubble != null) {
+                // 第五轮：1.63 真机完整日志定性——同应用气泡被重建，第二次
+                // addBubble 的是新 Bubble 实例+新 iconView（parent=false），
+                // 容器里旧图标已停在图标行终点（tx=490 ty=207）；1.63 snap
+                // 用 getExpandedBubbleXY 槽位坐标把新图标停到 tx=371，随后
+                // 官方又移到 489，旧图标移除与新图标就位不同帧/不同位置，
+                // 行内空缺跳动。修复：登记每次 addBubble 的图标->包名/key，
+                // 展开态新图标加入时 snap 优先对齐容器中现存同排图标坐标，
+                // 同包名旧图标在新图标就位同一帧隐藏。
+                final java.util.Map<View, String> iconOwner =
+                        java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
                 hook(addBubble).intercept(chain -> {
                     View iconView = null;
                     boolean wasAttachedVisible = false;
@@ -365,8 +375,17 @@ public class MoreBubbleHookModule extends XposedModule {
                     boolean hasParent = false;
                     int visBefore = -1;
                     float txBefore = 0f, tyBefore = 0f;
+                    String bubblePkg = null;
+                    String bubbleKey = null;
+                    // proceed 前快照容器现存图标（proceed 可能移除旧图标）
+                    java.util.List<View> existingIcons = new java.util.ArrayList<>();
+                    java.util.Map<View, float[]> existingPos = new java.util.IdentityHashMap<>();
                     try {
                         Object bubble = chain.getArg(0);
+                        Object pkgVal = bubble != null ? getField(bubble, "mPackageName") : null;
+                        if (pkgVal instanceof String) bubblePkg = (String) pkgVal;
+                        Object keyVal = bubble != null ? getField(bubble, "mKey") : null;
+                        if (keyVal instanceof String) bubbleKey = (String) keyVal;
                         Object icon = bubble != null ? getField(bubble, "mIconView") : null;
                         if (icon instanceof View) {
                             iconView = (View) icon;
@@ -378,6 +397,25 @@ public class MoreBubbleHookModule extends XposedModule {
                         }
                         Object expanded = getField(chain.getThisObject(), "mIsExpanded");
                         stackExpanded = Boolean.TRUE.equals(expanded);
+                        if (iconView != null && (bubblePkg != null || bubbleKey != null)) {
+                            iconOwner.put(iconView,
+                                    (bubblePkg != null ? bubblePkg : "") + "|"
+                                            + (bubbleKey != null ? bubbleKey : ""));
+                        }
+                        Object cont = getField(chain.getThisObject(), "mBubbleContainer");
+                        if (cont instanceof ViewGroup) {
+                            ViewGroup vg = (ViewGroup) cont;
+                            for (int i = 0; i < vg.getChildCount(); i++) {
+                                View child = vg.getChildAt(i);
+                                if (child == null || child == iconView) continue;
+                                // 只认登记过的应用图标（overflow 图标不走
+                                // addBubble、不会被登记，天然排除）
+                                if (!iconOwner.containsKey(child)) continue;
+                                existingIcons.add(child);
+                                existingPos.put(child, new float[]{
+                                        child.getTranslationX(), child.getTranslationY()});
+                            }
+                        }
                         xlog("icon-blink2: addBubble attachedVisible=" + wasAttachedVisible
                                 + " stackExpanded=" + stackExpanded
                                 + (iconView != null
@@ -426,6 +464,7 @@ public class MoreBubbleHookModule extends XposedModule {
                             }
                             try { iconView.animate().cancel(); } catch (Throwable ignored) {}
                             float tx = txBefore, ty = tyBefore;
+                            String snapSource = "before";
                             try {
                                 Object positioner = getField(stack, "mPositioner");
                                 Object state = invoke(stack, "getState");
@@ -439,15 +478,64 @@ public class MoreBubbleHookModule extends XposedModule {
                                     if (xy instanceof android.graphics.PointF) {
                                         tx = ((android.graphics.PointF) xy).x;
                                         ty = ((android.graphics.PointF) xy).y;
+                                        snapSource = "expanded-xy";
                                     }
                                 }
                             } catch (Throwable ignored) {}
+                            // 第五轮：snap 优先对齐现存同排图标（旧图标已在
+                            // 图标行终点），同包名/key 优先，其次与槽位坐标
+                            // 同排（ty 接近）且距离最近者；无现存图标才用
+                            // getExpandedBubbleXY 槽位坐标。
+                            View sameOwnerOld = null;
+                            View alignTarget = null;
+                            float bestDist = Float.MAX_VALUE;
+                            for (View old : existingIcons) {
+                                String owner = iconOwner.get(old);
+                                boolean sameOwner = owner != null
+                                        && ((bubbleKey != null && bubbleKey.length() > 0
+                                                && owner.endsWith("|" + bubbleKey))
+                                            || (bubblePkg != null && bubblePkg.length() > 0
+                                                && owner.startsWith(bubblePkg + "|")));
+                                if (sameOwner && sameOwnerOld == null) sameOwnerOld = old;
+                                float[] pos = existingPos.get(old);
+                                if (pos == null) continue;
+                                if ("expanded-xy".equals(snapSource)
+                                        && Math.abs(pos[1] - ty) > 1f) continue;
+                                float dist = Math.abs(pos[0] - tx) + Math.abs(pos[1] - ty);
+                                if (sameOwner) dist -= 100000f;
+                                if (dist < bestDist) {
+                                    bestDist = dist;
+                                    alignTarget = old;
+                                }
+                            }
+                            if (alignTarget != null) {
+                                float[] pos = existingPos.get(alignTarget);
+                                tx = pos[0];
+                                ty = pos[1];
+                                snapSource = "existing-icon";
+                            }
                             iconView.setTranslationX(tx);
                             iconView.setTranslationY(ty);
                             iconView.setAlpha(1f);
                             iconView.setScaleX(1f);
                             iconView.setScaleY(1f);
                             iconView.setVisibility(View.VISIBLE);
+                            xlog("icon-blink5: newIcon=" + describeView(iconView)
+                                    + " pkg=" + bubblePkg + " key=" + bubbleKey
+                                    + " oldIcon=" + describeView(sameOwnerOld)
+                                    + " alignTarget=" + describeView(alignTarget)
+                                    + " snapSource=" + snapSource
+                                    + " tx=" + tx + " ty=" + ty);
+                            // 同包名旧图标与新图标同帧交接：新图标已就位，
+                            // 立即隐藏旧图标避免双图标/空缺；移除交给官方。
+                            if (sameOwnerOld != null && sameOwnerOld != iconView) {
+                                try {
+                                    sameOwnerOld.animate().cancel();
+                                    sameOwnerOld.setVisibility(View.INVISIBLE);
+                                    xlog("icon-blink5: hid same-owner old icon "
+                                            + describeView(sameOwnerOld));
+                                } catch (Throwable ignored) {}
+                            }
                             xlog("icon-blink4: snapped icon to expanded XY after re-add tx="
                                     + tx + " ty=" + ty + " vis was " + visBefore);
                             try { invoke(stack, "requestUpdate"); }
