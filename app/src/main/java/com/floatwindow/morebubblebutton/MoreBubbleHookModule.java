@@ -35,7 +35,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam;
 public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     /** 编译标记：日志里能直接看出跑的是哪一版 */
-    private static final String BUILD_TAG = "v1.61";
+    private static final String BUILD_TAG = "v1.62";
     private Object recentsViewInstance;
     private View bubbleButton;
     /** 第二行模式的容器（null = 跟随原按钮） */
@@ -400,6 +400,93 @@ public class MoreBubbleHookModule extends XposedModule {
                 Log.w(TAG, "BubbleStackView.addBubble(Bubble) not found");
             }
         } catch (Throwable t) { Log.w(TAG, "Hook icon blink: " + t.getMessage()); }
+
+        // 10. 图标闪没第三轮。1.61 真机日志只有一条 addBubble
+        //     attachedVisible=false stackExpanded=false，无 skip：冗余重加在
+        //     展开态根本没发生，闪没在展开动画本身。DEX 核对：
+        //     ExpandedAnimationController.expandFromStack ->
+        //     startOrUpdatePathAnimation 用 175ms ObjectAnimator 沿 Path 把图标
+        //     从当前 translation 动画到 getExpandedBubbleXY；onChildAdded 在
+        //     mAnimatingExpand 时也会再调 startOrUpdatePathAnimation 重启动画；
+        //     updateBubblePositions 在非动画期直接 setVisibility+setTranslation
+        //     到展开 XY。WPS 冷启动慢只是让 TaskView 可见/内容揭示时机晚，
+        //     图标行是 SystemUI 视图，WPS 藏不了它——触发条件在应用侧，
+        //     机制在 SystemUI 展开动画。
+        //     修复候选：同一次展开内路径动画只允许启动一次，后续重启动画
+        //     （onChildAdded 等）跳过，避免已飞入/就位图标被重新拽走造成行内
+        //     空缺；同时全链路打 icon-blink3 判别日志（expandFromStack /
+        //     startOrUpdatePathAnimation / updateBubblePositions /
+        //     addViewInternal / removeViewNoAnimation 前后图标 tx/ty/alpha/
+        //     visibility），若仍闪可直接看出哪一步动了图标。
+        try {
+            Class<?> eacCls = cl.loadClass(
+                    "com.android.wm.shell.bubbles.animation.ExpandedAnimationController");
+            Class<?> palCls = cl.loadClass(
+                    "com.android.wm.shell.bubbles.animation.PhysicsAnimationLayout");
+            final java.util.Map<Object, Boolean> pathStarted =
+                    java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+            Method expandFromStack = findMethodSystemUi(eacCls, "expandFromStack", Runnable.class);
+            if (expandFromStack != null) {
+                hook(expandFromStack).intercept(chain -> {
+                    pathStarted.put(chain.getThisObject(), Boolean.FALSE);
+                    xlog("icon-blink3: expandFromStack before " + iconStatesOf(chain.getThisObject()));
+                    Object r = chain.proceed();
+                    xlog("icon-blink3: expandFromStack after " + iconStatesOf(chain.getThisObject()));
+                    return r;
+                });
+            }
+            Method startPath = findMethodSystemUi(eacCls, "startOrUpdatePathAnimation", boolean.class);
+            if (startPath != null) {
+                hook(startPath).intercept(chain -> {
+                    Object self = chain.getThisObject();
+                    boolean expanding = Boolean.TRUE.equals(chain.getArg(0));
+                    boolean animExpand = Boolean.TRUE.equals(getField(self, "mAnimatingExpand"));
+                    xlog("icon-blink3: startOrUpdatePathAnimation expanding=" + expanding
+                            + " animExpand=" + animExpand
+                            + " pathStarted=" + pathStarted.get(self)
+                            + " " + iconStatesOf(self));
+                    if (expanding && animExpand && Boolean.TRUE.equals(pathStarted.get(self))) {
+                        xlog("icon-blink3: skip path animation restart during expand");
+                        return null;
+                    }
+                    if (expanding) pathStarted.put(self, Boolean.TRUE);
+                    Object r = chain.proceed();
+                    xlog("icon-blink3: startOrUpdatePathAnimation after " + iconStatesOf(self));
+                    return r;
+                });
+            }
+            Method updatePos = findMethodSystemUi(eacCls, "updateBubblePositions");
+            if (updatePos != null) {
+                hook(updatePos).intercept(chain -> {
+                    String before = iconStatesOf(chain.getThisObject());
+                    Object r = chain.proceed();
+                    String after = iconStatesOf(chain.getThisObject());
+                    if (!before.equals(after)) {
+                        xlog("icon-blink3: updateBubblePositions " + before + " -> " + after);
+                    }
+                    return r;
+                });
+            }
+            Method addInternal = findMethodSystemUi(palCls, "addViewInternal",
+                    View.class, int.class, ViewGroup.LayoutParams.class, boolean.class);
+            if (addInternal != null) {
+                hook(addInternal).intercept(chain -> {
+                    Object child = chain.getArg(0);
+                    xlog("icon-blink3: addViewInternal child=" + describeView(child));
+                    Object r = chain.proceed();
+                    xlog("icon-blink3: addViewInternal after child=" + describeView(child));
+                    return r;
+                });
+            }
+            Method removeNoAnim = findMethodSystemUi(palCls, "removeViewNoAnimation", View.class);
+            if (removeNoAnim != null) {
+                hook(removeNoAnim).intercept(chain -> {
+                    xlog("icon-blink3: removeViewNoAnimation child=" + describeView(chain.getArg(0)));
+                    return chain.proceed();
+                });
+            }
+            Log.i(TAG, "Hooked ExpandedAnimationController (icon blink3) OK");
+        } catch (Throwable t) { Log.w(TAG, "Hook icon blink3: " + t.getMessage()); }
 
         // 外部调用入口：BubblesManager 一创建就把广播接收器挂上去。
         // 只有拿到 manager 实例才能调用 BubbleController.expandStackAndSelectAppBubble；
@@ -1209,6 +1296,34 @@ public class MoreBubbleHookModule extends XposedModule {
             MoreBubbleHookModule m = sInstance;
             if (m != null) m.log(android.util.Log.INFO, TAG, msg);
         } catch (Throwable ignored) {
+        }
+    }
+
+    /** icon-blink3 判别日志：单个视图的类名与位置/可见性状态。 */
+    private static String describeView(Object o) {
+        if (!(o instanceof View)) return String.valueOf(o);
+        View v = (View) o;
+        return v.getClass().getSimpleName() + "@" + Integer.toHexString(System.identityHashCode(v))
+                + "[tx=" + v.getTranslationX() + " ty=" + v.getTranslationY()
+                + " alpha=" + v.getAlpha() + " vis=" + v.getVisibility()
+                + " parent=" + (v.getParent() != null) + "]";
+    }
+
+    /** icon-blink3 判别日志：ExpandedAnimationController 所属 stack 的全部图标状态。 */
+    private static String iconStatesOf(Object controller) {
+        try {
+            Object stack = getField(controller, "mBubbleStackView");
+            Object container = stack != null ? getField(stack, "mBubbleContainer") : null;
+            if (!(container instanceof ViewGroup)) return "icons=?";
+            ViewGroup vg = (ViewGroup) container;
+            StringBuilder sb = new StringBuilder("icons=[");
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                if (i > 0) sb.append(' ');
+                sb.append(describeView(vg.getChildAt(i)));
+            }
+            return sb.append(']').toString();
+        } catch (Throwable t) {
+            return "icons=err:" + t.getMessage();
         }
     }
 
