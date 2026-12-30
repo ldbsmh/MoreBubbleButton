@@ -35,7 +35,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam;
 public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     /** 编译标记：日志里能直接看出跑的是哪一版 */
-    private static final String BUILD_TAG = "v1.62";
+    private static final String BUILD_TAG = "v1.63";
     private Object recentsViewInstance;
     private View bubbleButton;
     /** 第二行模式的容器（null = 跟随原按钮） */
@@ -362,32 +362,97 @@ public class MoreBubbleHookModule extends XposedModule {
                     View iconView = null;
                     boolean wasAttachedVisible = false;
                     boolean stackExpanded = false;
+                    boolean hasParent = false;
+                    int visBefore = -1;
+                    float txBefore = 0f, tyBefore = 0f;
                     try {
                         Object bubble = chain.getArg(0);
                         Object icon = bubble != null ? getField(bubble, "mIconView") : null;
                         if (icon instanceof View) {
                             iconView = (View) icon;
-                            wasAttachedVisible = iconView.getParent() != null
-                                    && iconView.getVisibility() == View.VISIBLE;
+                            hasParent = iconView.getParent() != null;
+                            visBefore = iconView.getVisibility();
+                            txBefore = iconView.getTranslationX();
+                            tyBefore = iconView.getTranslationY();
+                            wasAttachedVisible = hasParent && visBefore == View.VISIBLE;
                         }
                         Object expanded = getField(chain.getThisObject(), "mIsExpanded");
                         stackExpanded = Boolean.TRUE.equals(expanded);
                         xlog("icon-blink2: addBubble attachedVisible=" + wasAttachedVisible
                                 + " stackExpanded=" + stackExpanded
                                 + (iconView != null
-                                        ? " tx=" + iconView.getTranslationX()
-                                                + " ty=" + iconView.getTranslationY()
+                                        ? " tx=" + txBefore + " ty=" + tyBefore
                                         : " icon=null"));
+                        // 第四轮：1.62 真机展开态确有第二次 addBubble，但
+                        // attachedVisible=false，1.61 跳过条件没满足。拆开
+                        // parent 与 visibility 记录，判别到底是哪一半为假。
+                        xlog("icon-blink4: addBubble parent=" + hasParent
+                                + " vis=" + visBefore
+                                + " stackExpanded=" + stackExpanded
+                                + " tx=" + txBefore + " ty=" + tyBefore
+                                + " alpha=" + (iconView != null ? iconView.getAlpha() : -1f));
                     } catch (Throwable ignored) {}
-                    if (wasAttachedVisible && stackExpanded) {
-                        xlog("icon-blink2: skip redundant re-add in expanded state");
+                    // 展开态 + 图标已在容器中（无论可见与否，INVISIBLE 多半是
+                    // 首次 onChildAdded 置的）：跳过冗余重加——addBubble 会先把
+                    // translationX 重置到堆叠位置再 remove/重加，触发飞入，
+                    // 这正是行内空缺。原地恢复可见即可。
+                    if (stackExpanded && iconView != null && hasParent) {
+                        try {
+                            iconView.setVisibility(View.VISIBLE);
+                            iconView.setAlpha(1f);
+                        } catch (Throwable ignored) {}
+                        xlog("icon-blink4: skip re-add in expanded state (parent present, vis was "
+                                + visBefore + ")");
                         try { invoke(chain.getThisObject(), "requestUpdate"); }
                         catch (Throwable ignored) {}
                         return null;
                     }
                     Object result = chain.proceed();
                     try {
-                        if (wasAttachedVisible && iconView != null
+                        if (stackExpanded && iconView != null && !hasParent) {
+                            // 图标此前不在容器中，必须走完 addBubble 完成加入；
+                            // 但重加触发的飞入动画/INVISIBLE 要立即取消，图标
+                            // 直接停在展开终点。终点优先用官方
+                            // BubblePositioner.getExpandedBubbleXY(index, state)，
+                            // 拿不到退回加入前保存的 translation。
+                            Object stack = chain.getThisObject();
+                            Object container = getField(stack, "mBubbleContainer");
+                            if (container != null) {
+                                try {
+                                    Method cancel = findMethodSystemUi(container.getClass(),
+                                            "cancelAnimationsOnView", View.class);
+                                    if (cancel != null) cancel.invoke(container, iconView);
+                                } catch (Throwable ignored) {}
+                            }
+                            try { iconView.animate().cancel(); } catch (Throwable ignored) {}
+                            float tx = txBefore, ty = tyBefore;
+                            try {
+                                Object positioner = getField(stack, "mPositioner");
+                                Object state = invoke(stack, "getState");
+                                int index = container instanceof ViewGroup
+                                        ? ((ViewGroup) container).indexOfChild(iconView) : -1;
+                                if (positioner != null && state != null && index >= 0) {
+                                    Method getXY = findMethodSystemUi(positioner.getClass(),
+                                            "getExpandedBubbleXY", int.class, state.getClass());
+                                    Object xy = getXY != null
+                                            ? getXY.invoke(positioner, index, state) : null;
+                                    if (xy instanceof android.graphics.PointF) {
+                                        tx = ((android.graphics.PointF) xy).x;
+                                        ty = ((android.graphics.PointF) xy).y;
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                            iconView.setTranslationX(tx);
+                            iconView.setTranslationY(ty);
+                            iconView.setAlpha(1f);
+                            iconView.setScaleX(1f);
+                            iconView.setScaleY(1f);
+                            iconView.setVisibility(View.VISIBLE);
+                            xlog("icon-blink4: snapped icon to expanded XY after re-add tx="
+                                    + tx + " ty=" + ty + " vis was " + visBefore);
+                            try { invoke(stack, "requestUpdate"); }
+                            catch (Throwable ignored) {}
+                        } else if (wasAttachedVisible && iconView != null
                                 && iconView.getVisibility() != View.VISIBLE) {
                             iconView.setVisibility(View.VISIBLE);
                             xlog("icon-blink: restored icon visibility after re-add in addBubble");
