@@ -35,7 +35,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam;
 public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     /** 编译标记：日志里能直接看出跑的是哪一版 */
-    private static final String BUILD_TAG = "v1.64";
+    private static final String BUILD_TAG = "v1.65";
     private Object recentsViewInstance;
     private View bubbleButton;
     /** 第二行模式的容器（null = 跟随原按钮） */
@@ -640,6 +640,115 @@ public class MoreBubbleHookModule extends XposedModule {
             }
             Log.i(TAG, "Hooked ExpandedAnimationController (icon blink3) OK");
         } catch (Throwable t) { Log.w(TAG, "Hook icon blink3: " + t.getMessage()); }
+
+        // 11. 小窗本体闪白/方形背景先出。DEX 实证（SystemUI classes3）：
+        //     白方块是 BubbleExpandedView.mExpandedViewContainer 的背景色，
+        //     applyThemeAttrs 里 setBackgroundColor(mBackgroundColorFloating)，
+        //     onFinishInflate 即设好；setContentVisibility 只调 TaskView 与
+        //     pointer 的 alpha，根本不碰容器背景。气泡重建时新 expandedView
+        //     在任务创建/首帧就绪前就被 updateExpandedBubble 加入并
+        //     setContentVisibility(true)，于是整片白背景先呈现、内容随后才到。
+        //     修复：新 expandedView（initialize 后、任务未创建）先把容器背景
+        //     设透明，内容就绪信号（BubbleTaskViewListener.onTaskCreated /
+        //     onTaskVisibilityChanged(true)）到达时恢复浮动背景色；1.5s 超时
+        //     兜底强制恢复，避免永远透明。只动背景色，不动 alpha/可见性，
+        //     不干扰官方展开/收起动画。overflow 视图无任务，不处理。
+        try {
+            Class<?> bevCls6 = cl.loadClass("com.android.wm.shell.bubbles.BubbleExpandedView");
+            Class<?> mgrCls = cl.loadClass("com.android.wm.shell.bubbles.BubbleExpandedViewManager");
+            Class<?> stackCls6 = cl.loadClass("com.android.wm.shell.bubbles.BubbleStackView");
+            Class<?> posCls = cl.loadClass("com.android.wm.shell.bubbles.BubblePositioner");
+            Class<?> btvCls = cl.loadClass("com.android.wm.shell.bubbles.BubbleTaskView");
+            Method initialize = findMethodSystemUi(bevCls6, "initialize",
+                    mgrCls, stackCls6, posCls, boolean.class, btvCls);
+            if (initialize != null) {
+                hook(initialize).intercept(chain -> {
+                    Object r = chain.proceed();
+                    try {
+                        Object ev = chain.getThisObject();
+                        int taskId = expandedTaskId(ev);
+                        xlog("icon-blink6: initialize expandedView=" + describeView(ev)
+                                + " taskId=" + taskId
+                                + " overflow=" + getField(ev, "mIsOverflow"));
+                        if (taskId <= 0 && ev instanceof View) {
+                            hideExpandedBg((View) ev, "initialize");
+                        }
+                    } catch (Throwable ignored) {}
+                    return r;
+                });
+            }
+            Method setContentVis = findMethodSystemUi(bevCls6, "setContentVisibility", boolean.class);
+            if (setContentVis != null) {
+                hook(setContentVis).intercept(chain -> {
+                    Object r = chain.proceed();
+                    try {
+                        Object ev = chain.getThisObject();
+                        boolean visible = Boolean.TRUE.equals(chain.getArg(0));
+                        int taskId = expandedTaskId(ev);
+                        xlog("icon-blink6: setContentVisibility visible=" + visible
+                                + " taskId=" + taskId
+                                + " expandedView=" + describeView(ev));
+                        // 内容被要求可见但任务还没创建：正是白方块窗口期，
+                        // 背景保持透明，等就绪信号恢复。
+                        if (visible && taskId <= 0 && ev instanceof View) {
+                            hideExpandedBg((View) ev, "contentVisible-before-task");
+                        }
+                    } catch (Throwable ignored) {}
+                    return r;
+                });
+            }
+            Method applyTheme = findMethodSystemUi(bevCls6, "applyThemeAttrs");
+            if (applyTheme != null) {
+                hook(applyTheme).intercept(chain -> {
+                    Object r = chain.proceed();
+                    try {
+                        // 主题刷新会把背景色设回去；仍在隐藏期就重新透明。
+                        Object ev = chain.getThisObject();
+                        if (ev instanceof View && sBgHiddenTimeouts.containsKey(ev)) {
+                            Object cont = getField(ev, "mExpandedViewContainer");
+                            if (cont instanceof View) ((View) cont).setBackgroundColor(0);
+                            xlog("icon-blink6: applyThemeAttrs re-hid bg expandedView="
+                                    + describeView(ev));
+                        }
+                    } catch (Throwable ignored) {}
+                    return r;
+                });
+            }
+            Class<?> listenerCls = cl.loadClass("com.android.wm.shell.bubbles.BubbleTaskViewListener");
+            Method onTaskCreated = findMethodSystemUi(listenerCls, "onTaskCreated",
+                    int.class, android.content.ComponentName.class);
+            if (onTaskCreated != null) {
+                hook(onTaskCreated).intercept(chain -> {
+                    Object r = chain.proceed();
+                    try {
+                        Object ev = expandedViewOfListener(chain.getThisObject());
+                        xlog("icon-blink6: onTaskCreated taskId=" + chain.getArg(0)
+                                + " expandedView=" + describeView(ev));
+                        if (ev instanceof View) restoreExpandedBg((View) ev, "onTaskCreated");
+                    } catch (Throwable ignored) {}
+                    return r;
+                });
+            }
+            Method onTaskVis = findMethodSystemUi(listenerCls, "onTaskVisibilityChanged",
+                    int.class, boolean.class);
+            if (onTaskVis != null) {
+                hook(onTaskVis).intercept(chain -> {
+                    Object r = chain.proceed();
+                    try {
+                        boolean visible = Boolean.TRUE.equals(chain.getArg(1));
+                        Object ev = expandedViewOfListener(chain.getThisObject());
+                        xlog("icon-blink6: onTaskVisibilityChanged visible=" + visible
+                                + " taskId=" + chain.getArg(0)
+                                + " expandedView=" + describeView(ev));
+                        if (visible && ev instanceof View) {
+                            restoreExpandedBg((View) ev, "onTaskVisibilityChanged");
+                        }
+                    } catch (Throwable ignored) {}
+                    return r;
+                });
+            }
+            Log.i(TAG, "Hooked BubbleExpandedView bg hide (icon blink6) OK");
+        } catch (Throwable t) { Log.w(TAG, "Hook icon blink6: " + t.getMessage()); }
 
         // 外部调用入口：BubblesManager 一创建就把广播接收器挂上去。
         // 只有拿到 manager 实例才能调用 BubbleController.expandStackAndSelectAppBubble；
@@ -1460,6 +1569,64 @@ public class MoreBubbleHookModule extends XposedModule {
                 + "[tx=" + v.getTranslationX() + " ty=" + v.getTranslationY()
                 + " alpha=" + v.getAlpha() + " vis=" + v.getVisibility()
                 + " parent=" + (v.getParent() != null) + "]";
+    }
+
+    /** icon-blink6：expandedView -> 背景隐藏的超时恢复 Runnable。 */
+    private static final java.util.Map<View, Runnable> sBgHiddenTimeouts =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    /** icon-blink6：expandedView 当前任务 id，未创建为 -1。 */
+    private static int expandedTaskId(Object expandedView) {
+        try {
+            Object listener = getField(expandedView, "mTaskViewListener");
+            Object id = listener != null ? getField(listener, "mTaskId") : null;
+            return id instanceof Integer ? (Integer) id : -1;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /** icon-blink6：由 BubbleTaskViewListener 反查其 expandedView（回调 this$0）。 */
+    private static Object expandedViewOfListener(Object listener) {
+        try {
+            Object callback = getField(listener, "mCallback");
+            return callback != null ? getField(callback, "this$0") : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** icon-blink6：内容就绪前把容器背景设透明，1.5s 超时强制恢复。 */
+    private static void hideExpandedBg(View expandedView, String signal) {
+        try {
+            if (Boolean.TRUE.equals(getField(expandedView, "mIsOverflow"))) return;
+            Object cont = getField(expandedView, "mExpandedViewContainer");
+            if (!(cont instanceof View)) return;
+            ((View) cont).setBackgroundColor(0);
+            Runnable old = sBgHiddenTimeouts.remove(expandedView);
+            if (old != null) expandedView.removeCallbacks(old);
+            Runnable timeout = () -> restoreExpandedBg(expandedView, "timeout-1500ms");
+            sBgHiddenTimeouts.put(expandedView, timeout);
+            expandedView.postDelayed(timeout, 1500);
+            xlog("icon-blink6: hid expanded bg signal=" + signal
+                    + " expandedView=" + describeView(expandedView));
+        } catch (Throwable ignored) {}
+    }
+
+    /** icon-blink6：内容就绪后恢复容器浮动背景色。 */
+    private static void restoreExpandedBg(View expandedView, String signal) {
+        try {
+            Runnable timeout = sBgHiddenTimeouts.remove(expandedView);
+            if (timeout == null) return;
+            expandedView.removeCallbacks(timeout);
+            Object cont = getField(expandedView, "mExpandedViewContainer");
+            Object color = getField(expandedView, "mBackgroundColorFloating");
+            if (cont instanceof View && color instanceof Integer) {
+                ((View) cont).setBackgroundColor((Integer) color);
+            }
+            xlog("icon-blink6: restored expanded bg signal=" + signal
+                    + " expandedView=" + describeView(expandedView));
+        } catch (Throwable ignored) {}
     }
 
     /** icon-blink3 判别日志：ExpandedAnimationController 所属 stack 的全部图标状态。 */
