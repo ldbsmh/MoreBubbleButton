@@ -35,7 +35,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam;
 public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     /** 编译标记：日志里能直接看出跑的是哪一版 */
-    private static final String BUILD_TAG = "v1.60";
+    private static final String BUILD_TAG = "v1.61";
     private Object recentsViewInstance;
     private View bubbleButton;
     /** 第二行模式的容器（null = 跟随原按钮） */
@@ -341,14 +341,18 @@ public class MoreBubbleHookModule extends XposedModule {
             }
         } catch (Throwable t) { Log.w(TAG, "Hook overflow plus suppression: " + t.getMessage()); }
 
-        // 9. 气泡展开时顶部应用图标闪没一两帧：BubbleStackView.addBubble 对已有
-        //    父容器的图标先 removeViewNoAnimation 再 addViewInternal 重加，触发
-        //    ExpandedAnimationController.onChildAdded 把子视图置 INVISIBLE，要等
-        //    下一帧 updateBubblePositions 才恢复 VISIBLE。内容揭示时 views-ready
-        //    回调再次 addBubble，于是图标消失一两帧（加号是 overflow 独立视图，
-        //    不受影响）。修复：addBubble 前记录图标是否已在容器中且可见，重加后
-        //    若被置 INVISIBLE 立即恢复——只对「重加」生效，新气泡首次加入仍走
-        //    官方 INVISIBLE + 路径动画，不改变入场行为。
+        // 9. 气泡展开时顶部应用图标闪没一两帧。1.60 假设重加后被置 INVISIBLE、
+        //    恢复可见性即可，真机证伪：录屏里同时有左上角飞入的小图标和图标行
+        //    图标，行内图标消失后小图标飞到行内位置。DEX 实证（SystemUI
+        //    classes3）：Bubble.mIconView 只在 updateViewInfo 未 inflated 时赋值
+        //    一次，不存在视图替换；真凶是 onBubbleViewsReady 无条件再次
+        //    addBubble——addBubble 先把图标 translationX 重置到堆叠位置、
+        //    removeViewNoAnimation 后 addViewInternal 重加，触发
+        //    ExpandedAnimationController.onChildAdded 的弹簧飞入（起点偏离终点
+        //    4 个气泡尺寸），于是已就位的行内图标被拽回左上角重新飞入，行内
+        //    空缺一两帧。修复：展开态下图标已在容器中且可见时，跳过这次冗余
+        //    重加（监听器/badge 首次加入已设置），只补 requestUpdate 刷新布局；
+        //    非展开态保留 1.60 的可见性恢复兜底。新气泡首次加入不受影响。
         try {
             Class<?> stackCls = cl.loadClass("com.android.wm.shell.bubbles.BubbleStackView");
             Class<?> bubbleCls = cl.loadClass("com.android.wm.shell.bubbles.Bubble");
@@ -357,6 +361,7 @@ public class MoreBubbleHookModule extends XposedModule {
                 hook(addBubble).intercept(chain -> {
                     View iconView = null;
                     boolean wasAttachedVisible = false;
+                    boolean stackExpanded = false;
                     try {
                         Object bubble = chain.getArg(0);
                         Object icon = bubble != null ? getField(bubble, "mIconView") : null;
@@ -365,7 +370,21 @@ public class MoreBubbleHookModule extends XposedModule {
                             wasAttachedVisible = iconView.getParent() != null
                                     && iconView.getVisibility() == View.VISIBLE;
                         }
+                        Object expanded = getField(chain.getThisObject(), "mIsExpanded");
+                        stackExpanded = Boolean.TRUE.equals(expanded);
+                        xlog("icon-blink2: addBubble attachedVisible=" + wasAttachedVisible
+                                + " stackExpanded=" + stackExpanded
+                                + (iconView != null
+                                        ? " tx=" + iconView.getTranslationX()
+                                                + " ty=" + iconView.getTranslationY()
+                                        : " icon=null"));
                     } catch (Throwable ignored) {}
+                    if (wasAttachedVisible && stackExpanded) {
+                        xlog("icon-blink2: skip redundant re-add in expanded state");
+                        try { invoke(chain.getThisObject(), "requestUpdate"); }
+                        catch (Throwable ignored) {}
+                        return null;
+                    }
                     Object result = chain.proceed();
                     try {
                         if (wasAttachedVisible && iconView != null
