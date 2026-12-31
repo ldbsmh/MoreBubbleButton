@@ -35,7 +35,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam;
 public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     /** 编译标记：日志里能直接看出跑的是哪一版 */
-    private static final String BUILD_TAG = "v1.65";
+    private static final String BUILD_TAG = "v1.66";
     private Object recentsViewInstance;
     private View bubbleButton;
     /** 第二行模式的容器（null = 跟随原按钮） */
@@ -641,18 +641,27 @@ public class MoreBubbleHookModule extends XposedModule {
             Log.i(TAG, "Hooked ExpandedAnimationController (icon blink3) OK");
         } catch (Throwable t) { Log.w(TAG, "Hook icon blink3: " + t.getMessage()); }
 
-        // 11. 小窗本体闪白/方形背景先出。DEX 实证（SystemUI classes3）：
-        //     白方块是 BubbleExpandedView.mExpandedViewContainer 的背景色，
-        //     applyThemeAttrs 里 setBackgroundColor(mBackgroundColorFloating)，
-        //     onFinishInflate 即设好；setContentVisibility 只调 TaskView 与
-        //     pointer 的 alpha，根本不碰容器背景。气泡重建时新 expandedView
-        //     在任务创建/首帧就绪前就被 updateExpandedBubble 加入并
-        //     setContentVisibility(true)，于是整片白背景先呈现、内容随后才到。
-        //     修复：新 expandedView（initialize 后、任务未创建）先把容器背景
-        //     设透明，内容就绪信号（BubbleTaskViewListener.onTaskCreated /
-        //     onTaskVisibilityChanged(true)）到达时恢复浮动背景色；1.5s 超时
-        //     兜底强制恢复，避免永远透明。只动背景色，不动 alpha/可见性，
-        //     不干扰官方展开/收起动画。overflow 视图无任务，不处理。
+        // 11. 小窗本体闪白/方形背景先出，第七轮统一揭示门控（冷热都覆盖）。
+        //     场景分清（yong 纠正）：冷启动气泡重建、图标闪没（1.64 对齐压住）；
+        //     热启动任务已存在，展开时方形白背景先出、内容晚一拍。1.65 只在
+        //     任务未创建（mTaskId<=0）时藏背景，热启动不触发，修不了热启动。
+        //     DEX 实证（SystemUI classes3，声明方法表）：
+        //     - 白方块是 BubbleExpandedView.mExpandedViewContainer 背景色，
+        //       applyThemeAttrs setBackgroundColor(mBackgroundColorFloating)，
+        //       setContentVisibility 只调 TaskView/pointer alpha 不碰背景。
+        //     - bubbles 包没有首帧回调：onTaskViewVisible 只有字符串、无方法；
+        //       最贴近内容就绪的信号是 BubbleTaskViewListener
+        //       .onTaskVisibilityChanged(taskId,true) 与回调
+        //       BubbleExpandedView$6.onContentVisibilityChanged(true)。
+        //       onTaskCreated 只证明任务建好、不证明首帧到，只记日志不恢复。
+        //     - BubbleStackView.setExpanded(boolean,boolean) 是声明方法，
+        //       是每次展开/收起的武装/复位点；updateExpandedBubble 是
+        //       热启动换展开视图的路径，一并武装。
+        //     门控：每次展开（setExpanded(true)/updateExpandedBubble/
+        //     initialize/setContentVisibility(true) 且本次展开尚未揭示）
+        //     先藏背景（透明），内容就绪信号到达才恢复；收起复位；
+        //     1.5s 超时兜底，日志区分 timeout 与真实信号及耗时。
+        //     只动背景色，不动 alpha/可见性。overflow 视图无任务，不处理。
         try {
             Class<?> bevCls6 = cl.loadClass("com.android.wm.shell.bubbles.BubbleExpandedView");
             Class<?> mgrCls = cl.loadClass("com.android.wm.shell.bubbles.BubbleExpandedViewManager");
@@ -670,11 +679,58 @@ public class MoreBubbleHookModule extends XposedModule {
                         xlog("icon-blink6: initialize expandedView=" + describeView(ev)
                                 + " taskId=" + taskId
                                 + " overflow=" + getField(ev, "mIsOverflow"));
-                        if (taskId <= 0 && ev instanceof View) {
-                            hideExpandedBg((View) ev, "initialize");
+                        if (ev instanceof View) {
+                            registerExpandedView((View) ev);
+                            armRevealGate((View) ev, "initialize");
                         }
                     } catch (Throwable ignored) {}
                     return r;
+                });
+            }
+            // 每次展开重新武装、收起复位。武装在 proceed 前，背景先藏好
+            // 再让官方展开动画呈现，避免白方块抢先一帧。
+            Method setExpanded2 = findMethodSystemUi(stackCls6, "setExpanded",
+                    boolean.class, boolean.class);
+            if (setExpanded2 != null) {
+                hook(setExpanded2).intercept(chain -> {
+                    boolean expanded = Boolean.TRUE.equals(chain.getArg(0));
+                    try {
+                        xlog("icon-blink7: setExpanded expanded=" + expanded
+                                + " arg1=" + chain.getArg(1));
+                        if (expanded) {
+                            for (View ev : knownExpandedViews()) {
+                                markExpandStart(ev);
+                                armRevealGate(ev, "setExpanded");
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                    Object r = chain.proceed();
+                    try {
+                        if (!expanded) {
+                            for (View ev : knownExpandedViews()) {
+                                resetRevealGate(ev, "collapse-reset");
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                    return r;
+                });
+            } else {
+                Log.w(TAG, "BubbleStackView.setExpanded(boolean,boolean) not found");
+            }
+            // 热启动换展开视图路径：参数含合成 lambda 类，按名找声明方法。
+            for (Method m : stackCls6.getDeclaredMethods()) {
+                if (!"updateExpandedBubble".equals(m.getName())) continue;
+                m.setAccessible(true);
+                hook(m).intercept(chain -> {
+                    try {
+                        xlog("icon-blink7: updateExpandedBubble provider="
+                                + chain.getArg(0));
+                        for (View ev : knownExpandedViews()) {
+                            markExpandStart(ev);
+                            armRevealGate(ev, "updateExpandedBubble");
+                        }
+                    } catch (Throwable ignored) {}
+                    return chain.proceed();
                 });
             }
             Method setContentVis = findMethodSystemUi(bevCls6, "setContentVisibility", boolean.class);
@@ -688,10 +744,11 @@ public class MoreBubbleHookModule extends XposedModule {
                         xlog("icon-blink6: setContentVisibility visible=" + visible
                                 + " taskId=" + taskId
                                 + " expandedView=" + describeView(ev));
-                        // 内容被要求可见但任务还没创建：正是白方块窗口期，
-                        // 背景保持透明，等就绪信号恢复。
-                        if (visible && taskId <= 0 && ev instanceof View) {
-                            hideExpandedBg((View) ev, "contentVisible-before-task");
+                        // 冷热都进门控：本次展开尚未揭示才武装；已揭示后
+                        // 再来的 setContentVisibility(true) 不重复藏背景。
+                        if (visible && ev instanceof View) {
+                            registerExpandedView((View) ev);
+                            armRevealGateIfNotRevealed((View) ev, "setContentVisibility");
                         }
                     } catch (Throwable ignored) {}
                     return r;
@@ -702,9 +759,9 @@ public class MoreBubbleHookModule extends XposedModule {
                 hook(applyTheme).intercept(chain -> {
                     Object r = chain.proceed();
                     try {
-                        // 主题刷新会把背景色设回去；仍在隐藏期就重新透明。
+                        // 主题刷新会把背景色设回去；门控武装期重新透明。
                         Object ev = chain.getThisObject();
-                        if (ev instanceof View && sBgHiddenTimeouts.containsKey(ev)) {
+                        if (ev instanceof View && isRevealGateArmed((View) ev)) {
                             Object cont = getField(ev, "mExpandedViewContainer");
                             if (cont instanceof View) ((View) cont).setBackgroundColor(0);
                             xlog("icon-blink6: applyThemeAttrs re-hid bg expandedView="
@@ -724,7 +781,13 @@ public class MoreBubbleHookModule extends XposedModule {
                         Object ev = expandedViewOfListener(chain.getThisObject());
                         xlog("icon-blink6: onTaskCreated taskId=" + chain.getArg(0)
                                 + " expandedView=" + describeView(ev));
-                        if (ev instanceof View) restoreExpandedBg((View) ev, "onTaskCreated");
+                        // 任务建好不等于首帧到：只记时序，不恢复背景，
+                        // 等 onTaskVisibilityChanged/onContentVisibilityChanged。
+                        if (ev instanceof View) {
+                            xlog("icon-blink7: onTaskCreated (log only) taskId="
+                                    + chain.getArg(0) + " gateArmed="
+                                    + isRevealGateArmed((View) ev));
+                        }
                     } catch (Throwable ignored) {}
                     return r;
                 });
@@ -740,15 +803,43 @@ public class MoreBubbleHookModule extends XposedModule {
                         xlog("icon-blink6: onTaskVisibilityChanged visible=" + visible
                                 + " taskId=" + chain.getArg(0)
                                 + " expandedView=" + describeView(ev));
-                        if (visible && ev instanceof View) {
-                            restoreExpandedBg((View) ev, "onTaskVisibilityChanged");
+                        if (ev instanceof View) {
+                            if (visible) {
+                                restoreExpandedBg((View) ev, "onTaskVisibilityChanged");
+                            } else {
+                                resetRevealGate((View) ev, "task-hidden-reset");
+                            }
                         }
                     } catch (Throwable ignored) {}
                     return r;
                 });
             }
-            Log.i(TAG, "Hooked BubbleExpandedView bg hide (icon blink6) OK");
-        } catch (Throwable t) { Log.w(TAG, "Hook icon blink6: " + t.getMessage()); }
+            // 回调侧就绪信号：BubbleExpandedView$6.onContentVisibilityChanged。
+            try {
+                Class<?> callbackCls = cl.loadClass(
+                        "com.android.wm.shell.bubbles.BubbleExpandedView$6");
+                Method onContentVis = findMethodSystemUi(callbackCls,
+                        "onContentVisibilityChanged", boolean.class);
+                if (onContentVis != null) {
+                    hook(onContentVis).intercept(chain -> {
+                        Object r = chain.proceed();
+                        try {
+                            boolean visible = Boolean.TRUE.equals(chain.getArg(0));
+                            Object ev = getField(chain.getThisObject(), "this$0");
+                            xlog("icon-blink7: onContentVisibilityChanged visible="
+                                    + visible + " expandedView=" + describeView(ev));
+                            if (visible && ev instanceof View) {
+                                restoreExpandedBg((View) ev, "onContentVisibilityChanged");
+                            }
+                        } catch (Throwable ignored) {}
+                        return r;
+                    });
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Hook onContentVisibilityChanged: " + t.getMessage());
+            }
+            Log.i(TAG, "Hooked BubbleExpandedView reveal gate (icon blink7) OK");
+        } catch (Throwable t) { Log.w(TAG, "Hook icon blink7: " + t.getMessage()); }
 
         // 外部调用入口：BubblesManager 一创建就把广播接收器挂上去。
         // 只有拿到 manager 实例才能调用 BubbleController.expandStackAndSelectAppBubble；
@@ -1571,11 +1662,58 @@ public class MoreBubbleHookModule extends XposedModule {
                 + " parent=" + (v.getParent() != null) + "]";
     }
 
-    /** icon-blink6：expandedView -> 背景隐藏的超时恢复 Runnable。 */
-    private static final java.util.Map<View, Runnable> sBgHiddenTimeouts =
+    /** icon-blink7：单个 expandedView 的揭示门控状态。 */
+    private static final class RevealGate {
+        long expandAt;      // 本次展开开始时刻（uptimeMillis），0=未展开
+        long armedAt;       // 门控武装时刻，0=未武装
+        long revealedAt;    // 最近一次内容就绪信号时刻
+        boolean cold;       // 武装时任务未创建=冷启动，已存在=热启动
+        Runnable timeout;   // 1.5s 超时兜底
+    }
+
+    /** icon-blink7：expandedView -> 门控状态（弱引用，视图回收自动清）。 */
+    private static final java.util.Map<View, RevealGate> sRevealGates =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
-    /** icon-blink6：expandedView 当前任务 id，未创建为 -1。 */
+    private static RevealGate revealGateOf(View expandedView) {
+        synchronized (sRevealGates) {
+            RevealGate g = sRevealGates.get(expandedView);
+            if (g == null) {
+                g = new RevealGate();
+                sRevealGates.put(expandedView, g);
+            }
+            return g;
+        }
+    }
+
+    /** icon-blink7：登记已见 expandedView，展开/收起时批量武装/复位。 */
+    private static void registerExpandedView(View expandedView) {
+        if (Boolean.TRUE.equals(getField(expandedView, "mIsOverflow"))) return;
+        revealGateOf(expandedView);
+    }
+
+    private static java.util.List<View> knownExpandedViews() {
+        synchronized (sRevealGates) {
+            return new java.util.ArrayList<>(sRevealGates.keySet());
+        }
+    }
+
+    private static boolean isRevealGateArmed(View expandedView) {
+        synchronized (sRevealGates) {
+            RevealGate g = sRevealGates.get(expandedView);
+            return g != null && g.armedAt != 0;
+        }
+    }
+
+    /** icon-blink7：记录本次展开开始时刻，供「本次展开尚未揭示」判定。 */
+    private static void markExpandStart(View expandedView) {
+        RevealGate g = revealGateOf(expandedView);
+        synchronized (g) {
+            g.expandAt = android.os.SystemClock.uptimeMillis();
+        }
+    }
+
+    /** icon-blink6/7：expandedView 当前任务 id，未创建为 -1。 */
     private static int expandedTaskId(Object expandedView) {
         try {
             Object listener = getField(expandedView, "mTaskViewListener");
@@ -1596,29 +1734,75 @@ public class MoreBubbleHookModule extends XposedModule {
         }
     }
 
-    /** icon-blink6：内容就绪前把容器背景设透明，1.5s 超时强制恢复。 */
-    private static void hideExpandedBg(View expandedView, String signal) {
+    /**
+     * icon-blink7：武装揭示门控——冷热都先把容器背景设透明，内容就绪
+     * 信号到达才恢复；1.5s 超时兜底。已武装则不重复武装（不重置计时）。
+     */
+    private static void armRevealGate(View expandedView, String signal) {
         try {
             if (Boolean.TRUE.equals(getField(expandedView, "mIsOverflow"))) return;
             Object cont = getField(expandedView, "mExpandedViewContainer");
             if (!(cont instanceof View)) return;
+            RevealGate g = revealGateOf(expandedView);
+            int taskId = expandedTaskId(expandedView);
+            synchronized (g) {
+                if (g.armedAt != 0) return;
+                g.armedAt = android.os.SystemClock.uptimeMillis();
+                g.cold = taskId <= 0;
+                if (g.expandAt == 0) g.expandAt = g.armedAt;
+                Runnable timeout = () -> restoreExpandedBg(expandedView, "timeout-1500ms");
+                g.timeout = timeout;
+                expandedView.postDelayed(timeout, 1500);
+            }
             ((View) cont).setBackgroundColor(0);
-            Runnable old = sBgHiddenTimeouts.remove(expandedView);
-            if (old != null) expandedView.removeCallbacks(old);
-            Runnable timeout = () -> restoreExpandedBg(expandedView, "timeout-1500ms");
-            sBgHiddenTimeouts.put(expandedView, timeout);
-            expandedView.postDelayed(timeout, 1500);
             xlog("icon-blink6: hid expanded bg signal=" + signal
+                    + " expandedView=" + describeView(expandedView));
+            xlog("icon-blink7: gate armed signal=" + signal
+                    + " taskId=" + taskId + " cold=" + g.cold
                     + " expandedView=" + describeView(expandedView));
         } catch (Throwable ignored) {}
     }
 
-    /** icon-blink6：内容就绪后恢复容器浮动背景色。 */
+    /** icon-blink7：本次展开尚未揭示才武装，已揭示不重复藏背景。 */
+    private static void armRevealGateIfNotRevealed(View expandedView, String signal) {
+        try {
+            RevealGate g = revealGateOf(expandedView);
+            synchronized (g) {
+                if (g.armedAt != 0) return;
+                if (g.revealedAt > g.expandAt && g.expandAt != 0) {
+                    xlog("icon-blink7: skip arm, already revealed this expand signal="
+                            + signal + " taskId=" + expandedTaskId(expandedView));
+                    return;
+                }
+            }
+            armRevealGate(expandedView, signal);
+        } catch (Throwable ignored) {}
+    }
+
+    /** icon-blink6/7：内容就绪后恢复容器浮动背景色，记录信号与耗时。 */
     private static void restoreExpandedBg(View expandedView, String signal) {
         try {
-            Runnable timeout = sBgHiddenTimeouts.remove(expandedView);
-            if (timeout == null) return;
-            expandedView.removeCallbacks(timeout);
+            RevealGate g = revealGateOf(expandedView);
+            long now = android.os.SystemClock.uptimeMillis();
+            long armedAt;
+            boolean cold;
+            synchronized (g) {
+                armedAt = g.armedAt;
+                cold = g.cold;
+                g.revealedAt = now;
+                g.armedAt = 0;
+                if (g.timeout != null) {
+                    expandedView.removeCallbacks(g.timeout);
+                    g.timeout = null;
+                }
+            }
+            if (armedAt == 0) {
+                // 门控未武装时就绪信号已到：记时序，证明信号相对展开的位置。
+                xlog("icon-blink7: ready signal with no gate signal=" + signal
+                        + " taskId=" + expandedTaskId(expandedView)
+                        + " sinceExpandMs=" + (g.expandAt == 0 ? -1 : now - g.expandAt));
+                return;
+            }
             Object cont = getField(expandedView, "mExpandedViewContainer");
             Object color = getField(expandedView, "mBackgroundColorFloating");
             if (cont instanceof View && color instanceof Integer) {
@@ -1626,6 +1810,36 @@ public class MoreBubbleHookModule extends XposedModule {
             }
             xlog("icon-blink6: restored expanded bg signal=" + signal
                     + " expandedView=" + describeView(expandedView));
+            xlog("icon-blink7: gate restored signal=" + signal
+                    + " taskId=" + expandedTaskId(expandedView) + " cold=" + cold
+                    + " gatedMs=" + (now - armedAt));
+        } catch (Throwable ignored) {}
+    }
+
+    /** icon-blink7：收起/任务隐藏时复位门控，背景恢复常显，下次展开重新武装。 */
+    private static void resetRevealGate(View expandedView, String signal) {
+        try {
+            RevealGate g = revealGateOf(expandedView);
+            boolean wasArmed;
+            synchronized (g) {
+                wasArmed = g.armedAt != 0;
+                g.armedAt = 0;
+                g.expandAt = 0;
+                g.revealedAt = 0;
+                if (g.timeout != null) {
+                    expandedView.removeCallbacks(g.timeout);
+                    g.timeout = null;
+                }
+            }
+            if (wasArmed) {
+                Object cont = getField(expandedView, "mExpandedViewContainer");
+                Object color = getField(expandedView, "mBackgroundColorFloating");
+                if (cont instanceof View && color instanceof Integer) {
+                    ((View) cont).setBackgroundColor((Integer) color);
+                }
+            }
+            xlog("icon-blink7: gate reset signal=" + signal + " wasArmed=" + wasArmed
+                    + " taskId=" + expandedTaskId(expandedView));
         } catch (Throwable ignored) {}
     }
 
