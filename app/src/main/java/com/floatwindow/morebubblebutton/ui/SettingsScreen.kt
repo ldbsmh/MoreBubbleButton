@@ -109,7 +109,7 @@ fun SettingsScreen() {
                 HorizontalDivider()
                 SwitchPreferenceRow(
                     title = "根页面返回贴边收起",
-                    subtitle = "气泡内退到根页面再返回时收起贴边而不是退出应用（默认关；需在 LSPosed 作用域勾选「系统框架」/android 并重启）",
+                    subtitle = "气泡内退到根页面再返回时收起贴边而不是退出应用（默认关；需在 LSPosed 作用域勾选「系统框架」并重启）",
                     checked = backCollapseEnabled,
                     onCheckedChange = {
                         backCollapseEnabled = it

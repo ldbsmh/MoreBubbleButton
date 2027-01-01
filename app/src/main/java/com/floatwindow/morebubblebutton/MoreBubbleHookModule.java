@@ -37,7 +37,7 @@ import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam;
 public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     /** 编译标记：日志里能直接看出跑的是哪一版 */
-    private static final String BUILD_TAG = "v1.73";
+    private static final String BUILD_TAG = "v1.74";
     private Object recentsViewInstance;
     private View bubbleButton;
     /** 第二行模式的容器（null = 跟随原按钮） */
@@ -66,9 +66,29 @@ public class MoreBubbleHookModule extends XposedModule {
      */
     @Override
     public void onSystemServerStarting(SystemServerStartingParam param) {
+        // 1.73 真机卡死教训：本回调在 system_server 启动最早期，此时同步
+        // loadClass/装 hook/取 Context/发广播都可能与启动流程的锁与服务就绪
+        // 顺序相撞。这里只登记 classloader 并延迟到启动基本完成后再装，
+        // 回调本身零阻塞立即返回。
+        xlog("back-collapse: onSystemServerStarting, deferring system_server hooks");
+        scheduleSystemServerHooks(param.getClassLoader());
+    }
+
+    /** 延迟安装 system_server hook（专用线程等待，不占主线程/WM 线程）。 */
+    private void scheduleSystemServerHooks(ClassLoader cl) {
         if (!sSystemServerHooked.compareAndSet(false, true)) return;
-        xlog("back-collapse: onSystemServerStarting, installing system_server hooks");
-        hookSystemServer(param.getClassLoader());
+        Thread t = new Thread(() -> {
+            try {
+                Thread.sleep(20_000L);
+            } catch (InterruptedException ignored) {}
+            try {
+                hookSystemServer(cl);
+            } catch (Throwable th) {
+                xlog("back-collapse: deferred hookSystemServer failed: " + th);
+            }
+        }, "MoreBubbleBackCollapseInit");
+        t.setDaemon(true);
+        t.start();
     }
 
     @Override
@@ -88,10 +108,9 @@ public class MoreBubbleHookModule extends XposedModule {
             // 不用 isFirstPackage 门控：它表示「进程里第一个加载的包」，system_server
             // 里若有别的包先加载，hook 会永不安装且无任何回执（1.72 真机零 ack 的
             // 候选断点之一）。改用自有 once 守卫，失败只回执日志，绝不能影响启动。
-            if (!sSystemServerHooked.compareAndSet(false, true)) return;
-            xlog("back-collapse: android package loaded, installing system_server hooks"
+            xlog("back-collapse: android package loaded, deferring system_server hooks"
                     + " firstPackage=" + param.isFirstPackage());
-            hookSystemServer(param.getDefaultClassLoader());
+            scheduleSystemServerHooks(param.getDefaultClassLoader());
         }
     }
 
