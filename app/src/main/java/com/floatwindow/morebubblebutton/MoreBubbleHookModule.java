@@ -35,7 +35,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam;
 public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     /** 编译标记：日志里能直接看出跑的是哪一版 */
-    private static final String BUILD_TAG = "v1.69";
+    private static final String BUILD_TAG = "v1.70";
     private Object recentsViewInstance;
     private View bubbleButton;
     /** 第二行模式的容器（null = 跟随原按钮） */
@@ -881,6 +881,35 @@ public class MoreBubbleHookModule extends XposedModule {
                 });
             } else {
                 Log.w(TAG, "BubbleStackView.animateSwitchBubbles not found");
+            }
+            // 第十一轮：指向图标的三角（pointer）挪一下。DEX 实证
+            // BubbleStackView.updatePointerPosition(animate) 按
+            // getBubbleIndex(展开气泡) + getState()（numberOfBubbles=
+            // 容器 childCount）算图标槽位 x，再调
+            // BubbleExpandedView.setPointerPosition(x, onLeft, animate)；
+            // animate=true 时 post 的 lambda 用 ViewPropertyAnimator
+            // 把 mPointerView 滑到 mPointerPos，false 时直接落位。
+            // 同 owner 替换期间 childCount 含被替代旧图标（暂时多 1），
+            // 目标槽位被带偏（1.69 实测终态 tx=489.5，临时三槽位
+            // 目标偏左约 118px）；updateExpandedBubble 先以
+            // animate=false 把三角直接放到偏左位置，旧图标移除后
+            // 后续 animate=true 调用再把它滑回图标正下方，yong 看到
+            // 的就是三角挪一下。1.69 settle 只处理了图标行、没处理
+            // pointer。修法见 settlePointerPosition：替换期间按排除
+            // 旧图标的计数算目标并强制不动画，普通展开跟随、切不同
+            // 应用滑动、收起不含被替代旧图标，不受影响。
+            Method updatePointer = findMethodSystemUi(stackCls6,
+                    "updatePointerPosition", boolean.class);
+            if (updatePointer != null) {
+                hook(updatePointer).intercept(chain -> {
+                    boolean animate = Boolean.TRUE.equals(chain.getArg(0));
+                    if (settlePointerPosition(chain.getThisObject(), animate)) {
+                        return null;
+                    }
+                    return chain.proceed();
+                });
+            } else {
+                Log.w(TAG, "BubbleStackView.updatePointerPosition not found");
             }
             Method setContentVis = findMethodSystemUi(bevCls6, "setContentVisibility", boolean.class);
             if (setContentVis != null) {
@@ -1954,6 +1983,126 @@ public class MoreBubbleHookModule extends XposedModule {
             return true;
         } catch (Throwable t) {
             xlog("icon-blink10: settle failed, official path: " + t.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * icon-blink11：同 owner 替换期间拦截官方 updatePointerPosition。
+     *
+     * 官方目标 x 按含被替代旧图标的 childCount 算槽位（见 hook 处
+     * 注释），三角先落偏左位置、旧图标移除后再 animate 滑回。
+     * 这里按排除旧图标后的计数与展开图标在保留列表中的索引算
+     * 官方终态槽位，调官方 setPointerPosition(终态, onLeft, false)
+     * 直接落位（padding/三角方向仍走官方逻辑），并 post 一个兜底
+     * 取消可能已启动的 ViewPropertyAnimator 后按 mPointerPos
+     * 重申落位，避免先前排队的 animate lambda 把三角再滑走。
+     * 旧图标被官方移除后 replaced 为空，后续调用走官方原路
+     * （目标已是终态，animate 也是原地不动）。
+     *
+     * 返回 true 表示已处理（跳过官方 proceed）；条件不满足或计算
+     * 失败返回 false，走官方原路。
+     */
+    private static boolean settlePointerPosition(Object stack, boolean animate) {
+        try {
+            if (sReplacedOldIcons.isEmpty() || stack == null) return false;
+            Object container = getField(stack, "mBubbleContainer");
+            Object provider = getField(stack, "mExpandedBubble");
+            Object positioner = getField(stack, "mPositioner");
+            View curEv = currentExpandedView(stack);
+            Object curIcon = provider != null ? getField(provider, "mIconView") : null;
+            if (!(container instanceof ViewGroup) || provider == null
+                    || positioner == null || curEv == null
+                    || !(curIcon instanceof View)) {
+                return false;
+            }
+            ViewGroup vg = (ViewGroup) container;
+            java.util.List<View> replaced = new java.util.ArrayList<>();
+            java.util.List<View> kept = new java.util.ArrayList<>();
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View child = vg.getChildAt(i);
+                if (child != null && child != curIcon
+                        && sReplacedOldIcons.contains(child)) {
+                    replaced.add(child);
+                } else if (child != null) {
+                    kept.add(child);
+                }
+            }
+            int keptIndex = kept.indexOf(curIcon);
+            if (replaced.isEmpty() || keptIndex < 0) return false;
+            Method getState = findMethodSystemUi(stack.getClass(), "getState");
+            if (getState == null) return false;
+            Object state = getState.invoke(stack);
+            if (state == null) return false;
+            Method getXY = findMethodSystemUi(positioner.getClass(),
+                    "getExpandedBubbleXY", int.class, state.getClass());
+            if (getXY == null) return false;
+            java.lang.reflect.Field numField =
+                    state.getClass().getDeclaredField("numberOfBubbles");
+            numField.setAccessible(true);
+            java.lang.reflect.Field selField =
+                    state.getClass().getDeclaredField("selectedIndex");
+            selField.setAccessible(true);
+            int origNum = numField.getInt(state);
+            int origSel = selField.getInt(state);
+            float bubblePos;
+            try {
+                numField.setInt(state, kept.size());
+                selField.setInt(state, keptIndex);
+                Object xy = getXY.invoke(positioner, keptIndex, state);
+                if (!(xy instanceof android.graphics.PointF)) return false;
+                android.graphics.PointF p = (android.graphics.PointF) xy;
+                Object vertical = invokeSystemUi(positioner, "showBubblesVertically");
+                bubblePos = Boolean.TRUE.equals(vertical) ? p.y : p.x;
+            } finally {
+                numField.setInt(state, origNum);
+                selField.setInt(state, origSel);
+            }
+            boolean onLeft = Boolean.TRUE.equals(
+                    getField(stack, "mStackOnLeftOrWillBe"));
+            Object pointerObj = getField(curEv, "mPointerView");
+            View pointer = pointerObj instanceof View ? (View) pointerObj : null;
+            String pointerBefore = describeViewScale(pointer);
+            if (pointer != null) pointer.animate().cancel();
+            Method setPointer = findMethodSystemUi(curEv.getClass(),
+                    "setPointerPosition", float.class, boolean.class, boolean.class);
+            if (setPointer == null) return false;
+            setPointer.invoke(curEv, bubblePos, onLeft, false);
+            // 兜底：官方 setPointerPosition 把落位 post 到下一帧，
+            // 先前排队的 animate lambda 若已启动 animator，直接
+            // setTranslation 会被动画逐帧覆盖；排在其后取消并按
+            // mPointerPos 重申。展开窗已脱离容器（收起）则不复活。
+            if (pointer != null) {
+                curEv.post(() -> {
+                    try {
+                        if (curEv.getParent() == null) return;
+                        pointer.animate().cancel();
+                        Object pos = getField(curEv, "mPointerPos");
+                        if (pos instanceof android.graphics.PointF) {
+                            android.graphics.PointF pf =
+                                    (android.graphics.PointF) pos;
+                            pointer.setTranslationX(pf.x);
+                            pointer.setTranslationY(pf.y);
+                            pointer.setVisibility(View.VISIBLE);
+                            xlog("icon-blink11: pointer settled tx=" + pf.x
+                                    + " ty=" + pf.y
+                                    + " pointer=" + describeViewScale(pointer));
+                        }
+                    } catch (Throwable ignored) {}
+                });
+            }
+            xlog("icon-blink11: settle pointer animateArg=" + animate
+                    + " childCount=" + vg.getChildCount()
+                    + " kept=" + kept.size() + " replaced=" + replaced.size()
+                    + " keptIndex=" + keptIndex
+                    + " bubblePos=" + bubblePos
+                    + " iconTx=" + ((View) curIcon).getTranslationX()
+                    + " onLeft=" + onLeft
+                    + " pointerBefore=" + pointerBefore);
+            return true;
+        } catch (Throwable t) {
+            xlog("icon-blink11: settle pointer failed, official path: "
+                    + t.getMessage());
             return false;
         }
     }
