@@ -51,6 +51,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>1.72 真机零 ack 后的补强：每次 register 附带 ping 探活；发出 register/ping
  * 后数秒仍无任何 ack 时，SystemUI 侧打明确警告（先查 LSPosed system 作用域
  * 是否勾选并完整重启——只重启 SystemUI 时 system_server 里没有模块）。
+ *
+ * <p>1.73 真机系统卡死后的非阻塞改造（1.74）：hook 安装延迟到启动基本完成；
+ * ack 广播全部异步到专用线程，调用线程只入队；finish 判定零 Provider 查询
+ * （开关只认 SystemUI 上报值）、零同步广播、反射句柄缓存；Context 只用已
+ * 缓存引用，删除强行创建 system context 的路径；判定单次超 50ms 自禁用。
  */
 public final class BackCollapseBridge {
     private static final String TAG = "MoreBubbleModule";
@@ -109,6 +114,13 @@ public final class BackCollapseBridge {
     private static volatile String sHookSummary = "hooks not installed yet";
     private static volatile long sLastEvalAckAt;
     private static volatile long sLastBackAckAt;
+    /** ack 专用单线程：任何调用线程（WM 锁/输入分发/主线程）只入队不发广播。 */
+    private static volatile Handler sAckHandler;
+    /** 接收器安装只调度一次，防重试链叠加。 */
+    private static final java.util.concurrent.atomic.AtomicBoolean sReceiverScheduled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    /** 自禁用看门狗：判定路径一旦出现长阻塞，本进程内永久停用拦截。 */
+    private static volatile boolean sSelfDisabled;
 
     /** hook 安装完成后调用：记录计数并回执（SystemUI 未就绪时回执会丢，注册/探活回执会带全状态）。 */
     static void noteHooksInstalled(String summary) {
@@ -117,19 +129,42 @@ public final class BackCollapseBridge {
     }
 
     /**
-     * 发 ack 回执给 SystemUI。只丢日志不抛异常；Context 还没拿到时静默丢弃，
-     * 后续注册/探活回执会带上完整状态摘要，不依赖这一条。
+     * 发 ack 回执给 SystemUI（异步）：调用线程只入队，广播在专用线程发。
+     * 1.73 卡死教训：旧版在 finishIfPossible（WM 全局锁内）、
+     * startBackNavigation、interceptKeyBeforeDispatching 等路径同步
+     * sendBroadcast，binder 进 AMS 与 WM 锁存在锁序反转风险。
+     * Context 只用已缓存引用，拿不到就丢弃，绝不在热路径现取。
      */
     private static void ack(String msg) {
         try {
-            Context ctx = systemContext();
-            if (ctx == null) return;
-            Intent intent = new Intent(ACTION_ACK);
-            intent.setPackage("com.android.systemui");
-            intent.putExtra(EXTRA_ACK_MSG, msg);
-            ctx.sendBroadcast(intent);
-        } catch (Throwable ignored) {
-            // 回执失败不得影响任何原逻辑。
+            Handler handler = ackHandler();
+            if (handler == null) return;
+            handler.post(() -> {
+                try {
+                    Context ctx = sSystemContext;
+                    if (ctx == null) return;
+                    Intent intent = new Intent(ACTION_ACK);
+                    intent.setPackage("com.android.systemui");
+                    intent.putExtra(EXTRA_ACK_MSG, msg);
+                    ctx.sendBroadcast(intent);
+                } catch (Throwable ignored) {
+                    // 回执失败不得影响任何原逻辑。
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private static Handler ackHandler() {
+        Handler handler = sAckHandler;
+        if (handler != null) return handler;
+        synchronized (BackCollapseBridge.class) {
+            if (sAckHandler == null) {
+                HandlerThread thread = new HandlerThread("MoreBubbleBackCollapseAck");
+                thread.setDaemon(true);
+                thread.start();
+                sAckHandler = new Handler(thread.getLooper());
+            }
+            return sAckHandler;
         }
     }
 
@@ -148,7 +183,8 @@ public final class BackCollapseBridge {
             sLastBackAckAt = now;
             ack("back noted source=" + source);
         }
-        ensureRegisterReceiver();
+        // 不在此处 ensureRegisterReceiver：返回路径零额外工作，
+        // 接收器由延迟初始化统一安装。
     }
 
     /** 返回键事件时调用（只认 KEYCODE_BACK 的 ACTION_DOWN）。 */
@@ -169,23 +205,11 @@ public final class BackCollapseBridge {
      */
     static void ensureRegisterReceiver() {
         if (sRegisterReceiverDone) return;
-        // 主 Looper 在 system_server 早期可能还没 prepare，new Handler(null) 会在
-        // try 外抛 NPE、接收器永不安装且无回执（1.72 零 ack 候选断点之一）。
-        // 拿不到主 Looper 就用专用 HandlerThread，回调线程不影响判定逻辑。
-        final Handler handler;
-        try {
-            Looper main = Looper.getMainLooper();
-            if (main != null) {
-                handler = new Handler(main);
-            } else {
-                HandlerThread thread = new HandlerThread("MoreBubbleBackCollapseRx");
-                thread.start();
-                handler = new Handler(thread.getLooper());
-            }
-        } catch (Throwable t) {
-            ack("receiver install handler failed err=" + t);
-            return;
-        }
+        if (!sReceiverScheduled.compareAndSet(false, true)) return;
+        // 接收器注册与回调都放在 ack 专用线程，不占 system_server 主线程，
+        // 也不依赖主 Looper 是否已 prepare。重试在同一线程延迟进行，只此一条链。
+        Handler handler = ackHandler();
+        if (handler == null) return;
         handler.post(new Runnable() {
             private int attempt;
 
@@ -193,7 +217,7 @@ public final class BackCollapseBridge {
             public void run() {
                 if (sRegisterReceiverDone) return;
                 try {
-                    Context ctx = systemContext();
+                    Context ctx = sSystemContext;
                     if (ctx != null) {
                         IntentFilter filter = new IntentFilter();
                         filter.addAction(ACTION_REGISTER_BUBBLE_TASK);
@@ -207,7 +231,9 @@ public final class BackCollapseBridge {
                 } catch (Throwable t) {
                     ack("receiver install attempt failed attempt=" + attempt + " err=" + t);
                 }
-                if (++attempt < 60) {
+                // Context 还没捕获到：先尝试捕获（本线程，非热路径），再延迟重试。
+                captureSystemContext();
+                if (++attempt < 30) {
                     handler.postDelayed(this, 2000L);
                 } else {
                     ack("receiver install gave up after retries " + statusSummary());
@@ -222,51 +248,34 @@ public final class BackCollapseBridge {
      * ActivityThread.currentApplication()（主线程调用时才可能非 null）。
      * 拿到后缓存，后续 WM 线程等任意线程直接用缓存，不再碰 ThreadLocal。
      */
-    /** hook 安装时在 system_server 主线程路径调用：尽早把 Context 捕获缓存。 */
+    /**
+     * 捕获并缓存 system_server Context。只在延迟初始化线程与接收器重试链
+     * （非热路径）调用。只用静态字段/已就绪的 Application 两条路径；
+     * 1.73 的 getSystemContext()/ContextImpl.createSystemContext() 路径已删除：
+     * 启动早期强行创建 system context 会触发资源加载，与启动流程相撞。
+     */
     static void captureSystemContext() {
-        systemContext();
-    }
-
-    private static Context systemContext() {
-        Context cached = sSystemContext;
-        if (cached != null) return cached;
-        // 路径 1：AppGlobals 静态字段，任意线程可取。
+        if (sSystemContext != null) return;
         try {
             Class<?> appGlobals = Class.forName("android.app.AppGlobals");
             Object app = appGlobals.getMethod("getInitialApplication").invoke(null);
             if (app instanceof Context) {
                 sSystemContext = (Context) app;
-                return sSystemContext;
+                return;
             }
         } catch (Throwable ignored) {}
-        // 路径 2/3：ActivityThread.currentApplication / getSystemContext。
-        // currentActivityThread 走 ThreadLocal，只在主线程路径可靠，故 capture 时机重要。
         try {
             Class<?> activityThread = Class.forName("android.app.ActivityThread");
             Object app = activityThread.getMethod("currentApplication").invoke(null);
             if (app instanceof Context) {
                 sSystemContext = (Context) app;
-                return sSystemContext;
-            }
-            Object thread = activityThread.getMethod("currentActivityThread").invoke(null);
-            if (thread != null) {
-                Object ctx = activityThread.getMethod("getSystemContext").invoke(thread);
-                if (ctx instanceof Context) {
-                    sSystemContext = (Context) ctx;
-                    return sSystemContext;
-                }
-                // 路径 4：ContextImpl.createSystemContext(ActivityThread)。
-                Class<?> contextImpl = Class.forName("android.app.ContextImpl");
-                Object created = contextImpl
-                        .getMethod("createSystemContext", activityThread)
-                        .invoke(null, thread);
-                if (created instanceof Context) {
-                    sSystemContext = (Context) created;
-                    return sSystemContext;
-                }
             }
         } catch (Throwable ignored) {}
-        return null;
+    }
+
+    /** 只返回已缓存 Context，绝不现取（热路径零反射、零阻塞）。 */
+    private static Context systemContext() {
+        return sSystemContext;
     }
 
     private static final class RegisterReceiver extends BroadcastReceiver {
@@ -310,14 +319,13 @@ public final class BackCollapseBridge {
     }
 
     private static boolean isEnabledInSystemServer() {
+        // 只认 SystemUI 上报捎带的开关值。1.73 在此回退到
+        // ModuleSettings.isBackCollapseEnabled -> ContentResolver.query
+        // 模块 Provider，发生在 finishIfPossible 的 WM 锁内：binder 跨进程
+        // 查询 + synchronized 静态锁，是最可能的卡死点之一。未收到上报
+        // 一律默认关，不拦截。
         Boolean fromSystemUi = sEnabledFromSystemUi;
-        if (fromSystemUi != null) return fromSystemUi;
-        try {
-            Context ctx = systemContext();
-            if (ctx != null) return ModuleSettings.isBackCollapseEnabled(ctx);
-        } catch (Throwable ignored) {}
-        // 默认关：还没收到上报且设置读不到时不拦截。
-        return false;
+        return fromSystemUi != null && fromSystemUi;
     }
 
     /**
@@ -327,6 +335,8 @@ public final class BackCollapseBridge {
      * 必打，其余节流。开关关时照打判定、intercept=false reason=switch-off。
      */
     static int evaluateFinish(Object activityRecord, List<Object> args) {
+        if (sSelfDisabled) return -1;
+        long startNs = System.nanoTime();
         try {
             String reason = extractReason(args);
             Object task = invokeNoArg(activityRecord, "getTask");
@@ -368,6 +378,15 @@ public final class BackCollapseBridge {
         } catch (Throwable t) {
             ack("finish evaluate failed, passing through err=" + t);
             return -1;
+        } finally {
+            // 看门狗：判定在 WM 锁内执行，单次超过 50ms 说明路径上有阻塞，
+            // 立即自禁用拦截（本进程内），宁可功能失效不可再卡系统。
+            long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+            if (elapsedMs > 50L && !sSelfDisabled) {
+                sSelfDisabled = true;
+                ack("SELF-DISABLED evaluateFinish took " + elapsedMs
+                        + "ms, interception off for this process");
+            }
         }
     }
 
@@ -724,21 +743,45 @@ public final class BackCollapseBridge {
 
     // ==================== 反射工具（容错） ====================
 
+    /** 反射句柄缓存：finish 路径在 WM 锁内，不重复走类层级查找。 */
+    private static final Map<String, Field> sFieldCache = new ConcurrentHashMap<>();
+    private static final Map<String, Method> sMethodCache = new ConcurrentHashMap<>();
+    private static final Field NO_FIELD;
+    private static final Method NO_METHOD;
+    static {
+        Field f = null;
+        Method m = null;
+        try { f = BackCollapseBridge.class.getDeclaredField("TAG"); } catch (Throwable ignored) {}
+        try { m = BackCollapseBridge.class.getDeclaredMethod("pruneRegistry"); } catch (Throwable ignored) {}
+        NO_FIELD = f;
+        NO_METHOD = m;
+    }
+
     private static Object readField(Object obj, String name) {
         if (obj == null) return null;
-        Class<?> cls = obj.getClass();
-        while (cls != null) {
-            try {
-                Field field = cls.getDeclaredField(name);
-                field.setAccessible(true);
-                return field.get(obj);
-            } catch (NoSuchFieldException e) {
-                cls = cls.getSuperclass();
-            } catch (Throwable t) {
-                return null;
+        String key = obj.getClass().getName() + '#' + name;
+        Field field = sFieldCache.get(key);
+        if (field == null) {
+            Class<?> cls = obj.getClass();
+            while (cls != null && field == null) {
+                try {
+                    field = cls.getDeclaredField(name);
+                    field.setAccessible(true);
+                } catch (NoSuchFieldException e) {
+                    cls = cls.getSuperclass();
+                } catch (Throwable t) {
+                    break;
+                }
             }
+            if (field == null) field = NO_FIELD;
+            if (field != null) sFieldCache.put(key, field);
         }
-        return null;
+        if (field == null || field == NO_FIELD) return null;
+        try {
+            return field.get(obj);
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     private static Object invokeNoArg(Object obj, String name) {
@@ -752,15 +795,23 @@ public final class BackCollapseBridge {
     }
 
     private static Method findMethod(Class<?> cls, String name, Class<?>... params) {
-        while (cls != null) {
+        String key = cls.getName() + '#' + name + '/' + params.length;
+        Method cached = sMethodCache.get(key);
+        if (cached != null) return cached == NO_METHOD ? null : cached;
+        Method found = null;
+        Class<?> c = cls;
+        while (c != null && found == null) {
             try {
-                Method method = cls.getDeclaredMethod(name, params);
-                method.setAccessible(true);
-                return method;
+                found = c.getDeclaredMethod(name, params);
+                found.setAccessible(true);
             } catch (NoSuchMethodException e) {
-                cls = cls.getSuperclass();
+                c = c.getSuperclass();
+            } catch (Throwable t) {
+                break;
             }
         }
-        return null;
+        Method toCache = found != null ? found : NO_METHOD;
+        if (toCache != null) sMethodCache.put(key, toCache);
+        return found;
     }
 }

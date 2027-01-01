@@ -27,6 +27,7 @@ import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam;
@@ -42,6 +43,8 @@ public class MoreBubbleHookModule extends XposedModule {
     /** 第二行模式的容器（null = 跟随原按钮） */
     private static ViewGroup sSecondRow;
     private ClassLoader mLauncherClassLoader;
+    /** system_server hook 只装一次（不依赖 isFirstPackage 语义）。 */
+    private static final AtomicBoolean sSystemServerHooked = new AtomicBoolean(false);
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
@@ -55,16 +58,37 @@ public class MoreBubbleHookModule extends XposedModule {
 
 
     /**
-     * 紧急止损（1.74）：1.73 在真机上导致系统卡死，system_server 部分整体禁用。
-     * scope.list 已移除 system/android，正常情况下模块根本不会进 system_server；
-     * 即使旧作用域勾选残留使本回调被触发，也只打日志、绝不装任何 hook、
-     * 不取 Context、不发广播。BackCollapseBridge 代码保留待重新设计，
-     * 重启该功能前必须先解决：hook 延迟到 system_server 启动完成之后、
-     * finish/返回路径零同步广播与零 Provider 查询、Context 只用已缓存引用。
+     * system_server 入口（libxposed 现代 API）：在 system_server 里这个回调
+     * 替代 onPackageLoaded 的第一阶段，onPackageLoaded("android") 不会来；
+     * 且作用域里 system_server 的虚拟包名是 {@code system} 不是 {@code android}
+     * （android 只覆盖其 :ui 等进程组件）。1.72 两处都错：scope.list 只有
+     * android、只覆写 onPackageLoaded，模块从未进 system_server，零 ack。
      */
     @Override
     public void onSystemServerStarting(SystemServerStartingParam param) {
-        xlog("back-collapse: DISABLED in 1.74, not installing system_server hooks");
+        // 1.73 真机卡死教训：本回调在 system_server 启动最早期，此时同步
+        // loadClass/装 hook/取 Context/发广播都可能与启动流程的锁与服务就绪
+        // 顺序相撞。这里只登记 classloader 并延迟到启动基本完成后再装，
+        // 回调本身零阻塞立即返回。
+        xlog("back-collapse: onSystemServerStarting, deferring system_server hooks");
+        scheduleSystemServerHooks(param.getClassLoader());
+    }
+
+    /** 延迟安装 system_server hook（专用线程等待，不占主线程/WM 线程）。 */
+    private void scheduleSystemServerHooks(ClassLoader cl) {
+        if (!sSystemServerHooked.compareAndSet(false, true)) return;
+        Thread t = new Thread(() -> {
+            try {
+                Thread.sleep(20_000L);
+            } catch (InterruptedException ignored) {}
+            try {
+                hookSystemServer(cl);
+            } catch (Throwable th) {
+                xlog("back-collapse: deferred hookSystemServer failed: " + th);
+            }
+        }, "MoreBubbleBackCollapseInit");
+        t.setDaemon(true);
+        t.start();
     }
 
     @Override
@@ -80,9 +104,92 @@ public class MoreBubbleHookModule extends XposedModule {
             ClassLoader cl = param.getDefaultClassLoader();
             hookSystemUi(cl);
         } else if ("android".equals(pkg)) {
-            // 紧急止损（1.74）：同 onSystemServerStarting，绝不装 system_server hook。
-            xlog("back-collapse: DISABLED in 1.74, ignoring android package");
+            // system_server：根页面返回贴边收起需要在这里拦截根 Activity 的 finish。
+            // 不用 isFirstPackage 门控：它表示「进程里第一个加载的包」，system_server
+            // 里若有别的包先加载，hook 会永不安装且无任何回执（1.72 真机零 ack 的
+            // 候选断点之一）。改用自有 once 守卫，失败只回执日志，绝不能影响启动。
+            xlog("back-collapse: android package loaded, deferring system_server hooks"
+                    + " firstPackage=" + param.isFirstPackage());
+            scheduleSystemServerHooks(param.getDefaultClassLoader());
         }
+    }
+
+    /**
+     * system_server 侧 hook（根页面返回贴边收起，判定与广播在 BackCollapseBridge）：
+     * <ul>
+     *   <li>BackNavigationController.startBackNavigation 全部重载：记录返回手势时间；</li>
+     *   <li>PhoneWindowManager.interceptKeyBeforeDispatching：记录返回键时间（按钮导航）；</li>
+     *   <li>ActivityRecord.finishIfPossible 全部重载：气泡根 Activity 在返回后
+     *       app-request finish 时中止 finish，改让 SystemUI 收起贴边。</li>
+     * </ul>
+     * 任一类/方法找不到只记入回执摘要，不影响其余 hook，更不能拖垮 system_server。
+     * 安装计数经 ack 回执到 SystemUI（back-collapse-ack: loaded ...），真机可见。
+     */
+    private void hookSystemServer(ClassLoader cl) {
+        // 趁还在 system_server 主线程路径先捕获 Context 缓存（ack/接收器要用，
+        // ack 与被诊断对象同路，Context 拿不到时 ack 本身发不出）。
+        BackCollapseBridge.captureSystemContext();
+        int backNav = 0, backKey = 0, finish = 0;
+        StringBuilder errors = new StringBuilder();
+        try {
+            Class<?> backNavCls = cl.loadClass("com.android.server.wm.BackNavigationController");
+            for (Method m : backNavCls.getDeclaredMethods()) {
+                if (!"startBackNavigation".equals(m.getName())) continue;
+                m.setAccessible(true);
+                hook(m).intercept(chain -> {
+                    BackCollapseBridge.noteBackGesture("gesture");
+                    return chain.proceed();
+                });
+                backNav++;
+            }
+        } catch (Throwable t) {
+            errors.append(" startBackNavigation=").append(t);
+        }
+        try {
+            Class<?> pwmCls = cl.loadClass("com.android.server.policy.PhoneWindowManager");
+            for (Method m : pwmCls.getDeclaredMethods()) {
+                if (!"interceptKeyBeforeDispatching".equals(m.getName())) continue;
+                m.setAccessible(true);
+                hook(m).intercept(chain -> {
+                    for (Object arg : chain.getArgs()) {
+                        BackCollapseBridge.noteBackKeyEvent(arg);
+                    }
+                    return chain.proceed();
+                });
+                backKey++;
+            }
+        } catch (Throwable t) {
+            errors.append(" interceptKeyBeforeDispatching=").append(t);
+        }
+        try {
+            Class<?> recordCls = cl.loadClass("com.android.server.wm.ActivityRecord");
+            for (Method m : recordCls.getDeclaredMethods()) {
+                if (!"finishIfPossible".equals(m.getName())) continue;
+                m.setAccessible(true);
+                final Class<?> returnType = m.getReturnType();
+                hook(m).intercept(chain -> {
+                    int taskId = BackCollapseBridge.evaluateFinish(
+                            chain.getThisObject(), chain.getArgs());
+                    if (taskId >= 0 && BackCollapseBridge.sendCollapseBroadcast(taskId)) {
+                        BackCollapseBridge.consumeBackMark();
+                        // 与「finish 请求未执行」一致的返回值：
+                        // int 是 @FinishRequest 的 FINISH_RESULT_CANCELLED(=0，
+                        // AOSP ActivityRecord 常量)；boolean 是 false。
+                        if (returnType == boolean.class) return false;
+                        if (returnType == int.class) return 0;
+                        return null;
+                    }
+                    return chain.proceed();
+                });
+                finish++;
+            }
+        } catch (Throwable t) {
+            errors.append(" finishIfPossible=").append(t);
+        }
+        BackCollapseBridge.noteHooksInstalled("hooks startBackNavigation=" + backNav
+                + " interceptKey=" + backKey + " finishIfPossible=" + finish
+                + (errors.length() > 0 ? " errors:" + errors : ""));
+        BackCollapseBridge.ensureRegisterReceiver();
     }
 
     private ClassLoader mSystemUiClassLoader;
@@ -312,6 +419,8 @@ public class MoreBubbleHookModule extends XposedModule {
                     } else {
                         Log.i(TAG, "corner action: mManageButton not a View; skipped");
                     }
+                    // 根页面返回贴边：捕获 expandedView 并上报气泡 taskId（内部去重/重试）。
+                    BackCollapseBridge.captureExpandedView(chain.getThisObject());
                 } catch (Throwable t) {
                     Log.i(TAG, "corner action install: " + t.getMessage(), t);
                 }
@@ -851,6 +960,7 @@ public class MoreBubbleHookModule extends XposedModule {
                         Context appCtx = arg0 instanceof Context ? (Context) arg0 : null;
                         if (appCtx != null) sSystemUiContext = appCtx;
                         BubbleBroadcastBridge.attach(appCtx, self);
+                        BackCollapseBridge.attachSystemUi(appCtx, self);
                     } catch (Throwable t) { Log.w(TAG, "attach bridge: " + t.getMessage()); }
                     return result;
                 });
