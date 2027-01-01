@@ -82,9 +82,11 @@ public class MoreBubbleHookModule extends XposedModule {
     // 闪现已经发生，所以无效。
     //
     // 现在的做法：提交全屏转换前同步隐藏加号，并置此标志；hook
-    // BubbleOverflow.setVisible 这一唯一可见性入口，标志期间 VISIBLE 写入一律改
-    // GONE；下次 setExpanded(true) 时清标志，官方 animateExpansion 随即调用
-    // updateOverflowVisibility 把加号恢复，标题栏加号功能不受影响。
+    // BubbleStackView.updateOverflowVisibility（DEX 实证 BubbleOverflow 没有
+    // setVisible(int)，官方可见性只经此方法对 overflow 图标 ViewGroup 写
+    // setVisibility），标志期间其执行后强制 GONE；下次 setExpanded(true)
+    // 时清标志，官方 animateExpansion 随即调用 updateOverflowVisibility
+    // 把加号恢复，标题栏加号功能不受影响。
     private static volatile boolean sSuppressOverflowPlus;
 
     private void hookSystemUi(ClassLoader cl) {
@@ -302,27 +304,33 @@ public class MoreBubbleHookModule extends XposedModule {
             Log.i(TAG, "Hooked BubbleExpandedView.updateManageButtonIfExists (corner buttons) OK");
         } catch (Throwable t) { Log.e(TAG, "Hook manage button: " + t.getMessage()); }
 
-        // 8. 全屏转换期间屏蔽 overflow 加号：堵在 setVisible 这一唯一入口上。
-        //    标志由 expandBubbleFullscreen 在提交转换前置位、同步隐藏加号；
-        //    这里只负责拦截转换中途任何把加号重新置为 VISIBLE 的写入。
-        //    setExpanded(true) 时清标志，官方 animateExpansion 内的
-        //    updateOverflowVisibility 随即恢复加号，平时功能完整保留。
+        // 8. 全屏转换期间屏蔽 overflow 加号：堵在官方可见性入口上。
+        //    DEX 实证：BubbleOverflow 未声明 setVisible(int)（旧 hook 从未
+        //    挂上，只靠提交前同步隐藏撑）；官方只在
+        //    BubbleStackView.updateOverflowVisibility 里对 overflow 图标
+        //    ViewGroup 写 setVisibility。标志期间该方法执行后强制 GONE，
+        //    拦下转换中途任何恢复 VISIBLE 的写入；setExpanded(true) 时
+        //    清标志，官方 animateExpansion 内的 updateOverflowVisibility
+        //    随即恢复加号，平时功能完整保留。
         try {
-            Class<?> overflowCls = cl.loadClass("com.android.wm.shell.bubbles.BubbleOverflow");
-            Method setVisible = findMethodSystemUi(overflowCls, "setVisible", int.class);
-            if (setVisible != null) {
-                hook(setVisible).intercept(chain -> {
-                    Object arg = chain.getArg(0);
-                    if (sSuppressOverflowPlus && arg instanceof Integer
-                            && (Integer) arg == View.VISIBLE) {
-                        xlog("overflow plus: VISIBLE write suppressed during fullscreen conversion");
-                        return chain.proceed(new Object[]{View.GONE});
+            Class<?> stackCls8 = cl.loadClass("com.android.wm.shell.bubbles.BubbleStackView");
+            Method updateOverflowVisibility = findMethodSystemUi(stackCls8, "updateOverflowVisibility");
+            if (updateOverflowVisibility != null) {
+                hook(updateOverflowVisibility).intercept(chain -> {
+                    Object r = chain.proceed();
+                    if (sSuppressOverflowPlus) {
+                        try {
+                            Object overflow = getField(chain.getThisObject(), "mBubbleOverflow");
+                            if (setOverflowPlusVisible(overflow, View.GONE)) {
+                                xlog("overflow plus: VISIBLE write suppressed during fullscreen conversion");
+                            }
+                        } catch (Throwable ignored) {}
                     }
-                    return chain.proceed();
+                    return r;
                 });
-                Log.i(TAG, "Hooked BubbleOverflow.setVisible (suppress plus during fullscreen) OK");
+                xlog("overflow plus: hooked BubbleStackView.updateOverflowVisibility OK");
             } else {
-                Log.w(TAG, "BubbleOverflow.setVisible(int) not found");
+                xlog("overflow plus: updateOverflowVisibility not found, suppression hook missing");
             }
 
             // 清除抑制标志在下方 setExpanded(boolean,boolean) hook 里做：
@@ -2197,18 +2205,12 @@ public class MoreBubbleHookModule extends XposedModule {
     }
 
     /**
-     * 同步设置 overflow 加号可见性。优先走 BubbleOverflow.setVisible（官方唯一入口），
-     * 找不到时退回直接改 overflowBtn。返回是否成功。
+     * 同步设置 overflow 加号可见性。DEX 实证 BubbleOverflow 无 setVisible，
+     * 官方写的是 overflowBtn（getIconView 返回的 ViewGroup）的 visibility，
+     * 直接改 overflowBtn 与官方等价。返回是否成功。
      */
     private static boolean setOverflowPlusVisible(Object overflow, int visibility) {
         if (overflow == null) return false;
-        try {
-            Method setVisible = findMethodSystemUi(overflow.getClass(), "setVisible", int.class);
-            if (setVisible != null) {
-                setVisible.invoke(overflow, visibility);
-                return true;
-            }
-        } catch (Throwable ignored) {}
         try {
             Object btn = getField(overflow, "overflowBtn");
             if (btn instanceof View) {
@@ -2237,7 +2239,7 @@ public class MoreBubbleHookModule extends XposedModule {
 
             // 提交转换前同步隐藏 overflow 加号：官方要等收起动画结束才隐藏它，
             // 动画期间它会随图标列滑到贴边位置闪现。先置标志再隐藏，
-            // setVisible hook 会拦下转换中途任何 VISIBLE 写入；
+            // updateOverflowVisibility hook 会拦下转换中途任何 VISIBLE 恢复；
             // 下次 setExpanded(true) 时清标志、官方自动恢复加号。
             Object stackView = getField(expandedView, "mStackView");
             overflow = stackView != null ? getField(stackView, "mBubbleOverflow") : null;
