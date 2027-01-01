@@ -35,7 +35,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam;
 public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     /** 编译标记：日志里能直接看出跑的是哪一版 */
-    private static final String BUILD_TAG = "v1.66";
+    private static final String BUILD_TAG = "v1.67";
     private Object recentsViewInstance;
     private View bubbleButton;
     /** 第二行模式的容器（null = 跟随原按钮） */
@@ -662,6 +662,14 @@ public class MoreBubbleHookModule extends XposedModule {
         //     先藏背景（透明），内容就绪信号到达才恢复；收起复位；
         //     1.5s 超时兜底，日志区分 timeout 与真实信号及耗时。
         //     只动背景色，不动 alpha/可见性。overflow 视图无任务，不处理。
+        //     第八轮真机定性（1.66 热启动）：方形白背景没了，但就绪信号
+        //     onTaskVisibilityChanged/onContentVisibilityChanged 热启动不
+        //     再触发（任务早已可见），门控等满 1.5s 超时才恢复，期间内容
+        //     半透明透出启动器；且 updateExpandedBubble 旧代码把全部已登记
+        //     expandedView 都武装了。第八轮：热启动（cold=false）改用帧
+        //     回调（postOnAnimation 两帧）恢复背景，冷启动仍等就绪信号；
+        //     各武装点只作用于当前展开视图（provider.getExpandedView() /
+        //     stack.mExpandedBubble，DEX 实证字段与方法均存在）。
         try {
             Class<?> bevCls6 = cl.loadClass("com.android.wm.shell.bubbles.BubbleExpandedView");
             Class<?> mgrCls = cl.loadClass("com.android.wm.shell.bubbles.BubbleExpandedViewManager");
@@ -681,7 +689,20 @@ public class MoreBubbleHookModule extends XposedModule {
                                 + " overflow=" + getField(ev, "mIsOverflow"));
                         if (ev instanceof View) {
                             registerExpandedView((View) ev);
-                            armRevealGate((View) ev, "initialize");
+                            // 只武装当前展开视图：initialize 时若它不是
+                            // stack 当前展开的那个，只登记不武装，展开时
+                            // 由 setExpanded/updateExpandedBubble 武装。
+                            Object stack = chain.getArgs() != null
+                                    && chain.getArgs().size() > 1
+                                    ? chain.getArg(1) : null;
+                            if (currentExpandedView(stack) == ev) {
+                                armRevealGate((View) ev, "initialize");
+                                xlog("icon-blink8: initialize armedCount=1 taskId="
+                                        + taskId);
+                            } else {
+                                xlog("icon-blink8: initialize skip arm, not current"
+                                        + " expanded view armedCount=0 taskId=" + taskId);
+                            }
                         }
                     } catch (Throwable ignored) {}
                     return r;
@@ -694,22 +715,31 @@ public class MoreBubbleHookModule extends XposedModule {
             if (setExpanded2 != null) {
                 hook(setExpanded2).intercept(chain -> {
                     boolean expanded = Boolean.TRUE.equals(chain.getArg(0));
+                    // 只作用于当前展开视图（stack.mExpandedBubble 对应者），
+                    // 不再批量武装全部已登记视图。收起时 proceed 前先抓住
+                    // 当前视图，proceed 后 mExpandedBubble 可能已被清。
+                    View current = null;
                     try {
+                        current = currentExpandedView(chain.getThisObject());
                         xlog("icon-blink7: setExpanded expanded=" + expanded
                                 + " arg1=" + chain.getArg(1));
                         if (expanded) {
-                            for (View ev : knownExpandedViews()) {
-                                markExpandStart(ev);
-                                armRevealGate(ev, "setExpanded");
+                            if (current != null) {
+                                registerExpandedView(current);
+                                markExpandStart(current);
+                                armRevealGate(current, "setExpanded");
+                                xlog("icon-blink8: setExpanded armedCount=1 taskId="
+                                        + expandedTaskId(current));
+                            } else {
+                                xlog("icon-blink8: setExpanded skip arm, no current"
+                                        + " expanded view armedCount=0");
                             }
                         }
                     } catch (Throwable ignored) {}
                     Object r = chain.proceed();
                     try {
-                        if (!expanded) {
-                            for (View ev : knownExpandedViews()) {
-                                resetRevealGate(ev, "collapse-reset");
-                            }
+                        if (!expanded && current != null) {
+                            resetRevealGate(current, "collapse-reset");
                         }
                     } catch (Throwable ignored) {}
                     return r;
@@ -723,11 +753,21 @@ public class MoreBubbleHookModule extends XposedModule {
                 m.setAccessible(true);
                 hook(m).intercept(chain -> {
                     try {
-                        xlog("icon-blink7: updateExpandedBubble provider="
-                                + chain.getArg(0));
-                        for (View ev : knownExpandedViews()) {
+                        Object provider = chain.getArg(0);
+                        xlog("icon-blink7: updateExpandedBubble provider=" + provider);
+                        // 只武装 provider 对应的展开气泡；provider 为 null
+                        // 或找不到对应 expandedView 就跳过，不武装全部。
+                        View ev = expandedViewOfProvider(provider);
+                        if (ev != null) {
+                            registerExpandedView(ev);
                             markExpandStart(ev);
                             armRevealGate(ev, "updateExpandedBubble");
+                            xlog("icon-blink8: updateExpandedBubble armedCount=1 taskId="
+                                    + expandedTaskId(ev));
+                        } else {
+                            xlog("icon-blink8: updateExpandedBubble skip arm,"
+                                    + " provider=" + provider
+                                    + " expandedView=null armedCount=0");
                         }
                     } catch (Throwable ignored) {}
                     return chain.proceed();
@@ -748,7 +788,10 @@ public class MoreBubbleHookModule extends XposedModule {
                         // 再来的 setContentVisibility(true) 不重复藏背景。
                         if (visible && ev instanceof View) {
                             registerExpandedView((View) ev);
+                            // ev 本身即当前展开视图，武装范围恒为 1。
                             armRevealGateIfNotRevealed((View) ev, "setContentVisibility");
+                            xlog("icon-blink8: setContentVisibility armedCount=1 taskId="
+                                    + taskId);
                         }
                     } catch (Throwable ignored) {}
                     return r;
@@ -1669,6 +1712,7 @@ public class MoreBubbleHookModule extends XposedModule {
         long revealedAt;    // 最近一次内容就绪信号时刻
         boolean cold;       // 武装时任务未创建=冷启动，已存在=热启动
         Runnable timeout;   // 1.5s 超时兜底
+        Runnable frameCallback; // icon-blink8：热启动帧回调恢复（两帧）
     }
 
     /** icon-blink7：expandedView -> 门控状态（弱引用，视图回收自动清）。 */
@@ -1692,10 +1736,28 @@ public class MoreBubbleHookModule extends XposedModule {
         revealGateOf(expandedView);
     }
 
-    private static java.util.List<View> knownExpandedViews() {
-        synchronized (sRevealGates) {
-            return new java.util.ArrayList<>(sRevealGates.keySet());
-        }
+    /**
+     * icon-blink8：provider（BubbleViewProvider）对应的 expandedView。
+     * DEX 实证：接口有 getExpandedView()，Bubble 有 mExpandedView 字段。
+     * provider 为 null 或两者都拿不到时返回 null（调用方跳过武装）。
+     */
+    private static View expandedViewOfProvider(Object provider) {
+        if (provider == null) return null;
+        Object ev = invokeSystemUi(provider, "getExpandedView");
+        if (!(ev instanceof View)) ev = getField(provider, "mExpandedView");
+        return ev instanceof View ? (View) ev : null;
+    }
+
+    /**
+     * icon-blink8：stack 当前展开视图。DEX 实证：BubbleStackView 有
+     * mExpandedBubble（BubbleViewProvider）字段与 getExpandedView() 方法。
+     */
+    private static View currentExpandedView(Object stack) {
+        if (stack == null) return null;
+        View ev = expandedViewOfProvider(getField(stack, "mExpandedBubble"));
+        if (ev != null) return ev;
+        Object direct = invokeSystemUi(stack, "getExpandedView");
+        return direct instanceof View ? (View) direct : null;
     }
 
     private static boolean isRevealGateArmed(View expandedView) {
@@ -1753,6 +1815,34 @@ public class MoreBubbleHookModule extends XposedModule {
                 Runnable timeout = () -> restoreExpandedBg(expandedView, "timeout-1500ms");
                 g.timeout = timeout;
                 expandedView.postDelayed(timeout, 1500);
+                if (!g.cold) {
+                    // icon-blink8 热启动：任务早已可见，就绪信号不会再
+                    // 触发（1.66 实证等满超时、内容半透明）。改用帧回调：
+                    // postOnAnimation 两帧后内容已上屏，恢复不透明背景，
+                    // 官方 alpha 淡入在白背景之上完成、不再透出启动器，
+                    // 也不叠加透明期。armedAt 作令牌，过期回调不恢复
+                    // 下一次展开的门控。冷启动不走帧回调，仍等就绪信号。
+                    final long token = g.armedAt;
+                    Runnable secondFrame = () -> {
+                        boolean current;
+                        synchronized (g) {
+                            current = g.armedAt == token;
+                            if (current) g.frameCallback = null;
+                        }
+                        if (current) {
+                            restoreExpandedBg(expandedView, "frame-callback");
+                        }
+                    };
+                    Runnable firstFrame = () -> {
+                        synchronized (g) {
+                            if (g.armedAt != token) return;
+                            g.frameCallback = secondFrame;
+                        }
+                        expandedView.postOnAnimation(secondFrame);
+                    };
+                    g.frameCallback = firstFrame;
+                    expandedView.postOnAnimation(firstFrame);
+                }
             }
             ((View) cont).setBackgroundColor(0);
             xlog("icon-blink6: hid expanded bg signal=" + signal
@@ -1760,6 +1850,9 @@ public class MoreBubbleHookModule extends XposedModule {
             xlog("icon-blink7: gate armed signal=" + signal
                     + " taskId=" + taskId + " cold=" + g.cold
                     + " expandedView=" + describeView(expandedView));
+            xlog("icon-blink8: gate armed signal=" + signal
+                    + " taskId=" + taskId + " cold=" + g.cold
+                    + " restorePath=" + (g.cold ? "ready-signal" : "frame-callback"));
         } catch (Throwable ignored) {}
     }
 
@@ -1795,6 +1888,10 @@ public class MoreBubbleHookModule extends XposedModule {
                     expandedView.removeCallbacks(g.timeout);
                     g.timeout = null;
                 }
+                if (g.frameCallback != null) {
+                    expandedView.removeCallbacks(g.frameCallback);
+                    g.frameCallback = null;
+                }
             }
             if (armedAt == 0) {
                 // 门控未武装时就绪信号已到：记时序，证明信号相对展开的位置。
@@ -1813,6 +1910,10 @@ public class MoreBubbleHookModule extends XposedModule {
             xlog("icon-blink7: gate restored signal=" + signal
                     + " taskId=" + expandedTaskId(expandedView) + " cold=" + cold
                     + " gatedMs=" + (now - armedAt));
+            xlog("icon-blink8: gate restored signal=" + signal
+                    + " taskId=" + expandedTaskId(expandedView) + " cold=" + cold
+                    + " gatedMs=" + (now - armedAt)
+                    + " contentAlpha=" + expandedView.getAlpha());
         } catch (Throwable ignored) {}
     }
 
@@ -1829,6 +1930,10 @@ public class MoreBubbleHookModule extends XposedModule {
                 if (g.timeout != null) {
                     expandedView.removeCallbacks(g.timeout);
                     g.timeout = null;
+                }
+                if (g.frameCallback != null) {
+                    expandedView.removeCallbacks(g.frameCallback);
+                    g.frameCallback = null;
                 }
             }
             if (wasArmed) {
