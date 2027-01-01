@@ -49,7 +49,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * 所有反射与广播都容错，任何一环拿不到就放行原 finish（宁可退出，不可卡死）。
  *
  * <p>1.72 真机零 ack 后的补强：每次 register 附带 ping 探活；发出 register/ping
- * 后数秒仍无任何 ack 时，SystemUI 侧打明确警告（先查 LSPosed android 作用域
+ * 后数秒仍无任何 ack 时，SystemUI 侧打明确警告（先查 LSPosed system 作用域
  * 是否勾选并完整重启——只重启 SystemUI 时 system_server 里没有模块）。
  */
 public final class BackCollapseBridge {
