@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
@@ -46,6 +47,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * 每一环都发 ack 回执广播给 SystemUI，SystemUI 侧统一打
  * {@code back-collapse-ack:} 日志。回执失败只丢日志，绝不影响 finish 放行：
  * 所有反射与广播都容错，任何一环拿不到就放行原 finish（宁可退出，不可卡死）。
+ *
+ * <p>1.72 真机零 ack 后的补强：每次 register 附带 ping 探活；发出 register/ping
+ * 后数秒仍无任何 ack 时，SystemUI 侧打明确警告（先查 LSPosed android 作用域
+ * 是否勾选并完整重启——只重启 SystemUI 时 system_server 里没有模块）。
  */
 public final class BackCollapseBridge {
     private static final String TAG = "MoreBubbleModule";
@@ -77,6 +82,12 @@ public final class BackCollapseBridge {
     private static final long EVAL_ACK_THROTTLE_MS = 3000L;
     /** 返回打点回执节流间隔。 */
     private static final long BACK_ACK_THROTTLE_MS = 500L;
+    /** 发出 register/ping 后多久无 ack 打警告。 */
+    private static final long NO_ACK_WARN_DELAY_MS = 4000L;
+    /** 无 ack 警告节流间隔，防刷屏。 */
+    private static final long NO_ACK_WARN_THROTTLE_MS = 60 * 1000L;
+    /** register 附带 ping 的节流间隔（register 本身 30 秒去重，ping 不必更密）。 */
+    private static final long PING_THROTTLE_MS = 10 * 1000L;
 
     private BackCollapseBridge() {}
 
@@ -158,7 +169,23 @@ public final class BackCollapseBridge {
      */
     static void ensureRegisterReceiver() {
         if (sRegisterReceiverDone) return;
-        Handler handler = new Handler(Looper.getMainLooper());
+        // 主 Looper 在 system_server 早期可能还没 prepare，new Handler(null) 会在
+        // try 外抛 NPE、接收器永不安装且无回执（1.72 零 ack 候选断点之一）。
+        // 拿不到主 Looper 就用专用 HandlerThread，回调线程不影响判定逻辑。
+        final Handler handler;
+        try {
+            Looper main = Looper.getMainLooper();
+            if (main != null) {
+                handler = new Handler(main);
+            } else {
+                HandlerThread thread = new HandlerThread("MoreBubbleBackCollapseRx");
+                thread.start();
+                handler = new Handler(thread.getLooper());
+            }
+        } catch (Throwable t) {
+            ack("receiver install handler failed err=" + t);
+            return;
+        }
         handler.post(new Runnable() {
             private int attempt;
 
@@ -195,9 +222,15 @@ public final class BackCollapseBridge {
      * ActivityThread.currentApplication()（主线程调用时才可能非 null）。
      * 拿到后缓存，后续 WM 线程等任意线程直接用缓存，不再碰 ThreadLocal。
      */
+    /** hook 安装时在 system_server 主线程路径调用：尽早把 Context 捕获缓存。 */
+    static void captureSystemContext() {
+        systemContext();
+    }
+
     private static Context systemContext() {
         Context cached = sSystemContext;
         if (cached != null) return cached;
+        // 路径 1：AppGlobals 静态字段，任意线程可取。
         try {
             Class<?> appGlobals = Class.forName("android.app.AppGlobals");
             Object app = appGlobals.getMethod("getInitialApplication").invoke(null);
@@ -206,12 +239,31 @@ public final class BackCollapseBridge {
                 return sSystemContext;
             }
         } catch (Throwable ignored) {}
+        // 路径 2/3：ActivityThread.currentApplication / getSystemContext。
+        // currentActivityThread 走 ThreadLocal，只在主线程路径可靠，故 capture 时机重要。
         try {
             Class<?> activityThread = Class.forName("android.app.ActivityThread");
             Object app = activityThread.getMethod("currentApplication").invoke(null);
             if (app instanceof Context) {
                 sSystemContext = (Context) app;
                 return sSystemContext;
+            }
+            Object thread = activityThread.getMethod("currentActivityThread").invoke(null);
+            if (thread != null) {
+                Object ctx = activityThread.getMethod("getSystemContext").invoke(thread);
+                if (ctx instanceof Context) {
+                    sSystemContext = (Context) ctx;
+                    return sSystemContext;
+                }
+                // 路径 4：ContextImpl.createSystemContext(ActivityThread)。
+                Class<?> contextImpl = Class.forName("android.app.ContextImpl");
+                Object created = contextImpl
+                        .getMethod("createSystemContext", activityThread)
+                        .invoke(null, thread);
+                if (created instanceof Context) {
+                    sSystemContext = (Context) created;
+                    return sSystemContext;
+                }
             }
         } catch (Throwable ignored) {}
         return null;
@@ -228,7 +280,7 @@ public final class BackCollapseBridge {
                 return;
             }
             if (ACTION_PING.equals(intent.getAction())) {
-                ack("ping received " + statusSummary());
+                ack("ping received sender=" + sender + " " + statusSummary());
                 return;
             }
             if (!ACTION_REGISTER_BUBBLE_TASK.equals(intent.getAction())) return;
@@ -243,6 +295,7 @@ public final class BackCollapseBridge {
             pruneRegistry();
             sBubbleTasks.put(taskId, SystemClock.uptimeMillis());
             ack("register received taskId=" + taskId
+                    + " sender=" + sender
                     + " pkg=" + intent.getStringExtra(EXTRA_PACKAGE)
                     + " enabled=" + sEnabledFromSystemUi
                     + " registry=" + sBubbleTasks.keySet());
@@ -401,6 +454,10 @@ public final class BackCollapseBridge {
     private static volatile int sLastRegisteredTaskId = -1;
     private static volatile long sLastRegisteredAt;
     private static volatile Boolean sLastRegisteredEnabled;
+    /** 是否收到过任一 system_server ack；收到后取消无 ack 警告。 */
+    private static volatile boolean sAckReceived;
+    private static volatile long sLastPingAt;
+    private static volatile long sLastNoAckWarnAt;
     /**
      * taskId 重试链：updateManageButtonIfExists 在任务创建/attach 之前就被调用，
      * 那时 mBubble.mTaskId 还是 INVALID、controller.mTaskInfo 还是 null（真机
@@ -422,13 +479,52 @@ public final class BackCollapseBridge {
             sSystemUiReceiverRegistered = true;
             blog("collapse/ack receiver registered in SystemUI");
             // 探活：system_server 接收器装好则回执全状态；无回执即作用域/接收器未生效。
-            Intent ping = new Intent(ACTION_PING);
-            ping.setPackage("android");
-            ctx.sendBroadcast(ping);
-            blog("ping sent to system_server");
+            sendPing(ctx, "attach");
         } catch (Throwable t) {
             blog("collapse/ack receiver register failed: " + t);
         }
+    }
+
+    /**
+     * 发 ping 探活（节流）并安排无 ack 警告检查。register 附带 ping 的意义：
+     * ping 有回执而 register 没有，说明断点在 register 路径本身；两者都无回执，
+     * 说明 system_server 整环未通（作用域/重启/接收器/投递）。
+     */
+    private static void sendPing(Context ctx, String why) {
+        try {
+            long now = SystemClock.uptimeMillis();
+            if (now - sLastPingAt < PING_THROTTLE_MS) return;
+            sLastPingAt = now;
+            Intent ping = new Intent(ACTION_PING);
+            ping.setPackage("android");
+            ctx.sendBroadcast(ping);
+            blog("ping sent to system_server (" + why + ")");
+            scheduleNoAckWarning("ping");
+        } catch (Throwable t) {
+            blog("ping send failed: " + t);
+        }
+    }
+
+    /**
+     * 发出 register/ping 后延迟检查：仍无任何 ack 就打明确警告（节流）。
+     * 这是 1.72 真机零 ack 时缺的那行日志——当时只能看到 register sent，
+     * 看不出该查作用域/重启还是查接收器/投递。
+     */
+    private static void scheduleNoAckWarning(String what) {
+        if (sAckReceived) return;
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            if (sAckReceived) return;
+            long now = SystemClock.uptimeMillis();
+            if (now - sLastNoAckWarnAt < NO_ACK_WARN_THROTTLE_MS) return;
+            sLastNoAckWarnAt = now;
+            blog("WARNING no ack from system_server within "
+                    + (NO_ACK_WARN_DELAY_MS / 1000) + "s after " + what
+                    + ": check LSPosed scope includes system (system framework)"
+                    + " and the device was fully rebooted (restarting SystemUI alone"
+                    + " does not load the module into system_server); if scope and"
+                    + " reboot are confirmed, the receiver install or broadcast"
+                    + " delivery in system_server is broken");
+        }, NO_ACK_WARN_DELAY_MS);
     }
 
     /**
@@ -481,6 +577,10 @@ public final class BackCollapseBridge {
             sLastRegisteredEnabled = enabled;
             blog("register broadcast sent taskId=" + taskId + " pkg=" + pkg
                     + " enabled=" + enabled);
+            // 附带探活 + 无 ack 警告：register 本身应触发 register received 回执，
+            // ping 回执可区分「register 路径断」与「system_server 整环未通」。
+            sendPing(ctx, "with register");
+            scheduleNoAckWarning("register");
             return taskId;
         } catch (Throwable t) {
             sLastTaskIdFailReason = "exception: " + t;
@@ -594,7 +694,9 @@ public final class BackCollapseBridge {
                 return;
             }
             if (ACTION_ACK.equals(intent.getAction())) {
-                Log.i(TAG, "back-collapse-ack: " + intent.getStringExtra(EXTRA_ACK_MSG));
+                sAckReceived = true;
+                Log.i(TAG, "back-collapse-ack: " + intent.getStringExtra(EXTRA_ACK_MSG)
+                        + " sender=" + sender);
                 return;
             }
             if (!ACTION_COLLAPSE_BUBBLE_BACK.equals(intent.getAction())) return;
