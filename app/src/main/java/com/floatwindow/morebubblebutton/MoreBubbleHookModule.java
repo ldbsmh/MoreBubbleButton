@@ -35,7 +35,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam;
 public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     /** 编译标记：日志里能直接看出跑的是哪一版 */
-    private static final String BUILD_TAG = "v1.67";
+    private static final String BUILD_TAG = "v1.68";
     private Object recentsViewInstance;
     private View bubbleButton;
     /** 第二行模式的容器（null = 跟随原按钮） */
@@ -435,6 +435,8 @@ public class MoreBubbleHookModule extends XposedModule {
                     // translationX 重置到堆叠位置再 remove/重加，触发飞入，
                     // 这正是行内空缺。原地恢复可见即可。
                     if (stackExpanded && iconView != null && hasParent) {
+                        // 该图标重新成为当前图标，不再是被替代的旧图标
+                        sReplacedOldIcons.remove(iconView);
                         try {
                             iconView.setVisibility(View.VISIBLE);
                             iconView.setAlpha(1f);
@@ -528,12 +530,23 @@ public class MoreBubbleHookModule extends XposedModule {
                                     + " tx=" + tx + " ty=" + ty);
                             // 同包名旧图标与新图标同帧交接：新图标已就位，
                             // 立即隐藏旧图标避免双图标/空缺；移除交给官方。
+                            // 第九轮：1.67 真机录屏图标行双 W 重影——官方
+                            // updateBubblePositions 把旧图标从 INVISIBLE 改回
+                            // VISIBLE，与新图标同位置重叠。隐藏必须持续：
+                            // 登记进 sReplacedOldIcons，updateBubblePositions
+                            // 后由 rehideReplacedOldIcons 重新置 INVISIBLE。
+                            // 不直接移除视图，避免破坏官方动画记账。
+                            sReplacedOldIcons.remove(iconView);
                             if (sameOwnerOld != null && sameOwnerOld != iconView) {
                                 try {
                                     sameOwnerOld.animate().cancel();
                                     sameOwnerOld.setVisibility(View.INVISIBLE);
+                                    sReplacedOldIcons.add(sameOwnerOld);
                                     xlog("icon-blink5: hid same-owner old icon "
                                             + describeView(sameOwnerOld));
+                                    xlog("icon-blink9: registered replaced old icon "
+                                            + describeView(sameOwnerOld)
+                                            + " replacedBy=" + describeView(iconView));
                                 } catch (Throwable ignored) {}
                             }
                             xlog("icon-blink4: snapped icon to expanded XY after re-add tx="
@@ -613,6 +626,10 @@ public class MoreBubbleHookModule extends XposedModule {
                 hook(updatePos).intercept(chain -> {
                     String before = iconStatesOf(chain.getThisObject());
                     Object r = chain.proceed();
+                    // 第九轮：官方在此把被替代旧图标改回 VISIBLE 造成双图标
+                    // 重影，proceed 后持续重藏（当前展开图标永不隐藏）。
+                    rehideReplacedOldIcons(chain.getThisObject(),
+                            "updateBubblePositions");
                     String after = iconStatesOf(chain.getThisObject());
                     if (!before.equals(after)) {
                         xlog("icon-blink3: updateBubblePositions " + before + " -> " + after);
@@ -748,30 +765,96 @@ public class MoreBubbleHookModule extends XposedModule {
                 Log.w(TAG, "BubbleStackView.setExpanded(boolean,boolean) not found");
             }
             // 热启动换展开视图路径：参数含合成 lambda 类，按名找声明方法。
+            // 第九轮 DEX 实证（classes3 BubbleStackView.updateExpandedBubble）：
+            // 参数 provider 是切换前的旧气泡（previouslySelected），当前展开
+            // 气泡在 stack.mExpandedBubble、getExpandedView() 返回新窗。
+            // 旧代码把门控武装到了旧窗（1.67 日志 task958 武装、1.5s 超时
+            // 恢复在已移除的旧窗上），新窗靠 setContentVisibility 才武装。
+            // 改为武装当前新窗，且仅在真实切换（旧 provider 非空、新旧窗
+            // 不同）时武装，避免重排版调用把已揭示窗口背景重新藏掉。
             for (Method m : stackCls6.getDeclaredMethods()) {
                 if (!"updateExpandedBubble".equals(m.getName())) continue;
                 m.setAccessible(true);
                 hook(m).intercept(chain -> {
                     try {
-                        Object provider = chain.getArg(0);
-                        xlog("icon-blink7: updateExpandedBubble provider=" + provider);
-                        // 只武装 provider 对应的展开气泡；provider 为 null
-                        // 或找不到对应 expandedView 就跳过，不武装全部。
-                        View ev = expandedViewOfProvider(provider);
-                        if (ev != null) {
-                            registerExpandedView(ev);
-                            markExpandStart(ev);
-                            armRevealGate(ev, "updateExpandedBubble");
+                        Object stack = chain.getThisObject();
+                        Object prevProvider = chain.getArg(0);
+                        xlog("icon-blink7: updateExpandedBubble provider=" + prevProvider);
+                        View prevEv = expandedViewOfProvider(prevProvider);
+                        View curEv = currentExpandedView(stack);
+                        if (prevProvider != null && curEv != null && curEv != prevEv) {
+                            registerExpandedView(curEv);
+                            markExpandStart(curEv);
+                            armRevealGate(curEv, "updateExpandedBubble");
                             xlog("icon-blink8: updateExpandedBubble armedCount=1 taskId="
-                                    + expandedTaskId(ev));
+                                    + expandedTaskId(curEv));
+                            // 同 owner 替换（气泡重建）登记无闪切换，
+                            // animateSwitchBubbles 时强制官方 jumpcut。
+                            notePendingSeamlessSwap(stack, prevProvider, prevEv, curEv);
                         } else {
                             xlog("icon-blink8: updateExpandedBubble skip arm,"
-                                    + " provider=" + provider
-                                    + " expandedView=null armedCount=0");
+                                    + " provider=" + prevProvider
+                                    + " curEv=" + describeView(curEv)
+                                    + " armedCount=0");
                         }
                     } catch (Throwable ignored) {}
                     return chain.proceed();
                 });
+            }
+            // 第九轮无闪切换：同应用气泡重建时官方走 bubble-switch 交叉
+            // 淡化（DEX 实证 animateSwitchBubbles：mExpandedViewAlphaAnimator
+            // 0->1/150ms 改新窗 setContentAlpha+setBackgroundAlpha，
+            // mAnimatingOutSurfaceAlphaAnimator 1->0 淡出旧窗截图并弹簧滑出），
+            // 旧窗在新窗淡入未完成时被移除，yong 感知“新的覆盖旧的闪一下”。
+            // 官方 jumpcut 分支同调用栈 end() 两个 animator、无滑出弹簧，
+            // 是现成的无闪切换。animateSwitchBubbles 由官方在新窗内容可见
+            // 后才调用（mPendingSwitchContentWait 等 mIsContentVisible，
+            // 400ms 超时兜底），此时把同 owner 替换的 jumpcut 参数改 true，
+            // 新窗同帧完整覆盖旧窗，不会透出未就绪表面。普通展开、切到
+            // 不同应用、冷启动首次展开不登记、不改参数，保持官方动画。
+            Method animateSwitch = findMethodSystemUi(stackCls6, "animateSwitchBubbles",
+                    Runnable.class, boolean.class);
+            if (animateSwitch != null) {
+                hook(animateSwitch).intercept(chain -> {
+                    boolean jumpcut = Boolean.TRUE.equals(chain.getArg(1));
+                    PendingSwap pending = takePendingSeamlessSwap(chain.getThisObject());
+                    if (pending == null || jumpcut) {
+                        return chain.proceed();
+                    }
+                    View curEv = currentExpandedView(chain.getThisObject());
+                    String skip = seamlessSwapSkipReason(pending, curEv);
+                    if (skip != null) {
+                        xlog("icon-blink9: seamless swap skip reason=" + skip
+                                + " pkg=" + pending.pkg
+                                + " oldEv=" + describeView(pending.oldEv)
+                                + " newEv=" + describeView(curEv));
+                        return chain.proceed();
+                    }
+                    float alphaBefore = curEv.getAlpha();
+                    Object r = chain.proceed(new Object[]{chain.getArg(0), Boolean.TRUE});
+                    try {
+                        // 内容已可见才强制 jumpcut，背景可同帧恢复不透明，
+                        // 不留门控透明期透出启动器。
+                        if (isRevealGateArmed(curEv)) {
+                            restoreExpandedBg(curEv, "seamless-swap");
+                        }
+                        Object cont = getField(chain.getThisObject(),
+                                "mExpandedViewContainer");
+                        xlog("icon-blink9: seamless swap applied pkg=" + pending.pkg
+                                + " prevKey=" + pending.prevKey
+                                + " newKey=" + pending.newKey
+                                + " oldEv=" + describeView(pending.oldEv)
+                                + " newEv=" + describeView(curEv)
+                                + " taskId=" + expandedTaskId(curEv)
+                                + " alphaBefore=" + alphaBefore
+                                + " alphaAfter=" + curEv.getAlpha()
+                                + " container=" + describeView(cont)
+                                + " animatorsEndedByJumpcut=true");
+                    } catch (Throwable ignored) {}
+                    return r;
+                });
+            } else {
+                Log.w(TAG, "BubbleStackView.animateSwitchBubbles not found");
             }
             Method setContentVis = findMethodSystemUi(bevCls6, "setContentVisibility", boolean.class);
             if (setContentVis != null) {
@@ -1718,6 +1801,148 @@ public class MoreBubbleHookModule extends XposedModule {
     /** icon-blink7：expandedView -> 门控状态（弱引用，视图回收自动清）。 */
     private static final java.util.Map<View, RevealGate> sRevealGates =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    /**
+     * icon-blink9：已被同包名新图标替代的旧图标集合（弱引用）。
+     * 1.64 同帧隐藏被官方 updateBubblePositions 改回 VISIBLE，图标行出现
+     * 双图标重影；集合内图标在每次 updateBubblePositions 后持续重藏，
+     * 直到官方真正移除（parent 为空时清理）或它重新成为当前展开图标
+     * （移出集合、恢复正常）。只含被替代的旧实例，当前图标永不入集。
+     */
+    private static final java.util.Set<View> sReplacedOldIcons =
+            java.util.Collections.synchronizedSet(
+                    java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
+
+    /**
+     * icon-blink9：updateBubblePositions 后持续隐藏被替代旧图标。
+     * controller 为 ExpandedAnimationController，经 mBubbleStackView ->
+     * mExpandedBubble -> mIconView 定位当前展开图标并豁免。
+     */
+    private static void rehideReplacedOldIcons(Object controller, String trigger) {
+        try {
+            if (sReplacedOldIcons.isEmpty()) return;
+            Object stack = getField(controller, "mBubbleStackView");
+            Object provider = stack != null ? getField(stack, "mExpandedBubble") : null;
+            Object curIcon = provider != null ? getField(provider, "mIconView") : null;
+            java.util.List<View> snapshot;
+            synchronized (sReplacedOldIcons) {
+                snapshot = new java.util.ArrayList<>(sReplacedOldIcons);
+            }
+            for (View old : snapshot) {
+                if (old == curIcon) {
+                    // 重新成为当前展开图标：移出集合，不再隐藏
+                    sReplacedOldIcons.remove(old);
+                    xlog("icon-blink9: old icon is current again, unregistered "
+                            + describeView(old) + " trigger=" + trigger);
+                    continue;
+                }
+                if (old.getParent() == null) {
+                    // 官方已真正移除：清理登记，避免误伤后续同包名新气泡
+                    sReplacedOldIcons.remove(old);
+                    xlog("icon-blink9: old icon removed by system, unregistered "
+                            + describeView(old) + " trigger=" + trigger);
+                    continue;
+                }
+                if (old.getVisibility() == View.VISIBLE) {
+                    old.animate().cancel();
+                    old.setVisibility(View.INVISIBLE);
+                    xlog("icon-blink9: re-hid old icon " + describeView(old)
+                            + " trigger=" + trigger);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * icon-blink9：同 owner 气泡替换（重建）的待无闪切换登记。
+     * updateExpandedBubble 时旧窗仍在显示、新旧同包名同用户才登记；
+     * animateSwitchBubbles（官方等新窗内容可见后调用）消费登记并强制
+     * jumpcut。登记只活一次切换，过期或条件不满足直接丢弃走官方动画。
+     */
+    private static final class PendingSwap {
+        View oldEv;
+        View newEv;
+        String pkg;
+        String prevKey;
+        String newKey;
+        long at;
+    }
+
+    private static final java.util.Map<Object, PendingSwap> sPendingSwaps =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    /** provider 的 owner 标识：包名|用户。overflow 等无包名返回 null。 */
+    private static String ownerOfProvider(Object provider) {
+        if (provider == null) return null;
+        Object pkg = getField(provider, "mPackageName");
+        if (!(pkg instanceof String) || ((String) pkg).isEmpty()) return null;
+        Object user = getField(provider, "mUser");
+        return pkg + "|" + user;
+    }
+
+    private static void notePendingSeamlessSwap(Object stack, Object prevProvider,
+                                                View prevEv, View curEv) {
+        try {
+            Object curProvider = getField(stack, "mExpandedBubble");
+            String prevOwner = ownerOfProvider(prevProvider);
+            String curOwner = ownerOfProvider(curProvider);
+            // overflow 切入等无包名场景不是应用替换，静默不登记不记日志。
+            if (prevOwner == null || curOwner == null) return;
+            Object prevPkg = getField(prevProvider, "mPackageName");
+            if (!prevOwner.equals(curOwner)) {
+                xlog("icon-blink9: seamless swap skip reason=diff-owner"
+                        + " prevOwner=" + prevOwner + " curOwner=" + curOwner);
+                return;
+            }
+            boolean oldShowing = prevEv != null && prevEv.getParent() != null
+                    && prevEv.getVisibility() == View.VISIBLE
+                    && prevEv.getAlpha() >= 0.99f;
+            if (!oldShowing) {
+                xlog("icon-blink9: seamless swap skip reason=old-not-showing"
+                        + " pkg=" + prevPkg + " oldEv=" + describeView(prevEv)
+                        + " newEv=" + describeView(curEv));
+                return;
+            }
+            PendingSwap p = new PendingSwap();
+            p.oldEv = prevEv;
+            p.newEv = curEv;
+            p.pkg = String.valueOf(prevPkg);
+            Object pk = getField(prevProvider, "mKey");
+            Object nk = getField(curProvider, "mKey");
+            p.prevKey = pk != null ? String.valueOf(pk) : null;
+            p.newKey = nk != null ? String.valueOf(nk) : null;
+            p.at = android.os.SystemClock.uptimeMillis();
+            sPendingSwaps.put(stack, p);
+            xlog("icon-blink9: seamless swap pending pkg=" + p.pkg
+                    + " prevKey=" + p.prevKey + " newKey=" + p.newKey
+                    + " oldEv=" + describeView(prevEv)
+                    + " newEv=" + describeView(curEv)
+                    + " newTaskId=" + expandedTaskId(curEv));
+        } catch (Throwable ignored) {}
+    }
+
+    private static PendingSwap takePendingSeamlessSwap(Object stack) {
+        try {
+            return sPendingSwaps.remove(stack);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 强制 jumpcut 前的收窄条件，不满足返回原因（走官方交叉淡化）。 */
+    private static String seamlessSwapSkipReason(PendingSwap p, View curEv) {
+        // 官方内容等待上限 400ms 加表面同步，2s 外的登记视为过期残留。
+        if (android.os.SystemClock.uptimeMillis() - p.at > 2000) return "stale";
+        if (curEv == null || curEv != p.newEv) return "new-ev-mismatch";
+        if (curEv.getParent() == null) return "new-ev-detached";
+        if (expandedTaskId(curEv) <= 0) return "new-task-not-created";
+        // 400ms 超时兜底路径内容可能仍未可见，此时 jumpcut 会同帧
+        // 揭示空白表面，保持官方淡化。
+        if (!Boolean.TRUE.equals(getField(curEv, "mIsContentVisible"))) {
+            return "content-not-visible";
+        }
+        return null;
+    }
 
     private static RevealGate revealGateOf(View expandedView) {
         synchronized (sRevealGates) {
