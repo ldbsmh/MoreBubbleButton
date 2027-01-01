@@ -35,6 +35,8 @@ public class ModuleSettings {
     public static final String KEY_RADIAL_AREA_MIRROR = "radial_area_mirror";
     /** 轮盘应用名单：每行一个 `packageName|userId`，顺序即显示顺序 */
     public static final String KEY_RADIAL_APPS = "radial_apps";
+    /** 根页面返回贴边收起开关（默认关，手动开） */
+    public static final String KEY_BACK_COLLAPSE_ENABLED = "back_collapse_enabled";
     private static final String TAG = "MoreBubbleModule";
     private static final Uri SETTINGS_URI = SettingsProvider.CONTENT_URI;
     /** 成功缓存时长：开关变更最多延迟这么久生效。 */
@@ -271,6 +273,14 @@ public class ModuleSettings {
     }
     public static void setRadialAppsRaw(Context ctx, String raw) {
         getPrefs(ctx).edit().putString(KEY_RADIAL_APPS, raw == null ? "" : raw).apply();
+    }
+
+    /** 根页面返回贴边收起开关（默认关：未验证前不影响日常返回，手动开） */
+    public static boolean isBackCollapseEnabled(Context ctx) {
+        return getBoolean(ctx, KEY_BACK_COLLAPSE_ENABLED, false);
+    }
+    public static void setBackCollapseEnabled(Context ctx, boolean v) {
+        getPrefs(ctx).edit().putBoolean(KEY_BACK_COLLAPSE_ENABLED, v).apply();
     }
 
     private static int clamp(int v, int low, int high) {
