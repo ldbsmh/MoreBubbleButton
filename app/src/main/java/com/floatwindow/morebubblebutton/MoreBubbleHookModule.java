@@ -35,7 +35,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam;
 public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     /** 编译标记：日志里能直接看出跑的是哪一版 */
-    private static final String BUILD_TAG = "v1.68";
+    private static final String BUILD_TAG = "v1.69";
     private Object recentsViewInstance;
     private View bubbleButton;
     /** 第二行模式的容器（null = 跟随原按钮） */
@@ -413,7 +413,9 @@ public class MoreBubbleHookModule extends XposedModule {
                                 if (!iconOwner.containsKey(child)) continue;
                                 existingIcons.add(child);
                                 existingPos.put(child, new float[]{
-                                        child.getTranslationX(), child.getTranslationY()});
+                                        child.getTranslationX(), child.getTranslationY(),
+                                        child.getScaleX(), child.getScaleY(),
+                                        child.getAlpha()});
                             }
                         }
                         xlog("icon-blink2: addBubble attachedVisible=" + wasAttachedVisible
@@ -516,12 +518,30 @@ public class MoreBubbleHookModule extends XposedModule {
                                 ty = pos[1];
                                 snapSource = "existing-icon";
                             }
+                            // 第十轮：新图标继承对齐目标的完整呈现状态
+                            // （tx/ty/scaleX/scaleY/alpha），不只位置。
+                            float newScaleXBefore = iconView.getScaleX();
+                            float newScaleYBefore = iconView.getScaleY();
+                            float inheritScaleX = 1f, inheritScaleY = 1f, inheritAlpha = 1f;
+                            if (alignTarget != null) {
+                                float[] pos = existingPos.get(alignTarget);
+                                if (pos != null && pos.length >= 5) {
+                                    inheritScaleX = pos[2];
+                                    inheritScaleY = pos[3];
+                                    inheritAlpha = pos[4];
+                                }
+                            }
                             iconView.setTranslationX(tx);
                             iconView.setTranslationY(ty);
-                            iconView.setAlpha(1f);
-                            iconView.setScaleX(1f);
-                            iconView.setScaleY(1f);
+                            iconView.setAlpha(inheritAlpha);
+                            iconView.setScaleX(inheritScaleX);
+                            iconView.setScaleY(inheritScaleY);
                             iconView.setVisibility(View.VISIBLE);
+                            xlog("icon-blink10: snap inherit newIcon=" + describeView(iconView)
+                                    + " scaleBefore=" + newScaleXBefore + "/" + newScaleYBefore
+                                    + " scaleAfter=" + inheritScaleX + "/" + inheritScaleY
+                                    + " alphaAfter=" + inheritAlpha
+                                    + " alignTarget=" + describeView(alignTarget));
                             xlog("icon-blink5: newIcon=" + describeView(iconView)
                                     + " pkg=" + bubblePkg + " key=" + bubbleKey
                                     + " oldIcon=" + describeView(sameOwnerOld)
@@ -624,6 +644,12 @@ public class MoreBubbleHookModule extends XposedModule {
             Method updatePos = findMethodSystemUi(eacCls, "updateBubblePositions");
             if (updatePos != null) {
                 hook(updatePos).intercept(chain -> {
+                    // 第十轮：被替代旧图标还在容器里时，官方按含旧图标的
+                    // childCount 算行槽位并 spring 整行（见 settle 方法注释），
+                    // 拦截并按排除旧图标的计数直接落终态。
+                    if (settleReplacedIconRow(chain.getThisObject())) {
+                        return null;
+                    }
                     String before = iconStatesOf(chain.getThisObject());
                     Object r = chain.proceed();
                     // 第九轮：官方在此把被替代旧图标改回 VISIBLE 造成双图标
@@ -1786,6 +1812,150 @@ public class MoreBubbleHookModule extends XposedModule {
                 + "[tx=" + v.getTranslationX() + " ty=" + v.getTranslationY()
                 + " alpha=" + v.getAlpha() + " vis=" + v.getVisibility()
                 + " parent=" + (v.getParent() != null) + "]";
+    }
+
+    /** icon-blink10 判别日志：视图状态含 scale。 */
+    private static String describeViewScale(Object o) {
+        if (!(o instanceof View)) return String.valueOf(o);
+        View v = (View) o;
+        return v.getClass().getSimpleName() + "@" + Integer.toHexString(System.identityHashCode(v))
+                + "[tx=" + v.getTranslationX() + " ty=" + v.getTranslationY()
+                + " scale=" + v.getScaleX() + "/" + v.getScaleY()
+                + " alpha=" + v.getAlpha() + " vis=" + v.getVisibility()
+                + " parent=" + (v.getParent() != null) + "]";
+    }
+
+    /**
+     * icon-blink10：被替代旧图标仍在容器时，拦截官方 updateBubblePositions。
+     *
+     * DEX 实证（SystemUI classes3）+ 1.68 真机录屏逐帧：
+     * - BubbleStackView.getState() 把 numberOfBubbles 设为容器 childCount，
+     *   含 overflow 图标与被替代隐藏的旧图标。
+     * - ExpandedAnimationController.updateBubblePositions 非动画期按
+     *   BubblePositioner.getExpandedBubbleXY(index, state) 给每个子视图
+     *   spring TRANSLATION_X/Y；行起始按 numberOfBubbles 居中。
+     * - 替换后 childCount 暂时多 1（新+旧+overflow），展开动画结束的
+     *   end action 调 updateBubblePositions，整行被 spring 到多一个槽位的
+     *   位置（1.68 实测新图标 tx 491.78 向 371.5 槽位左移、overflow
+     *   tx 725.5 向 843.5 右移）；旧图标被 BubbleData 移除后
+     *   onChildRemoved 再调 updateBubblePositions，整行又弹回终态。
+     *   这就是 yong 看到的「图标位置会动一下」，与 scale 无关。
+     * - 动画状态在 view tag 的 SpringAnimation（cancelAnimationsOnView
+     *   可取消）与 path ObjectAnimator tag 中。
+     *
+     * 修法：旧图标还在容器时不走官方 spring，按排除旧图标后的计数与
+     * 索引算官方终态 XY，取消保留图标（含 overflow）的全部动画后同帧
+     * 直接落终态（tx/ty/scale/alpha/visibility），旧图标保持隐藏。
+     * 无时间窗、无轮询、不钉位置；旧图标被官方移除后 childCount 恢复
+     * 正确，后续 updateBubblePositions 走官方原路。普通展开飞入、切
+     * 不同应用、收起动画不含被替代旧图标，不受影响。
+     *
+     * 返回 true 表示已处理（跳过官方 proceed）；任何前置条件不满足或
+     * 计算失败返回 false，走官方原路。
+     */
+    private static boolean settleReplacedIconRow(Object controller) {
+        try {
+            if (sReplacedOldIcons.isEmpty()) return false;
+            if (Boolean.TRUE.equals(getField(controller, "mAnimatingExpand"))
+                    || Boolean.TRUE.equals(getField(controller, "mAnimatingCollapse"))) {
+                // 官方此时直接 return、不启动 spring，无需拦截
+                return false;
+            }
+            Object stack = getField(controller, "mBubbleStackView");
+            Object container = getField(controller, "mLayout");
+            if (!(container instanceof ViewGroup) && stack != null) {
+                container = getField(stack, "mBubbleContainer");
+            }
+            Object positioner = getField(controller, "mPositioner");
+            if (!(container instanceof ViewGroup) || stack == null || positioner == null) {
+                return false;
+            }
+            ViewGroup vg = (ViewGroup) container;
+            Object provider = getField(stack, "mExpandedBubble");
+            Object curIcon = provider != null ? getField(provider, "mIconView") : null;
+            java.util.List<View> replaced = new java.util.ArrayList<>();
+            java.util.List<View> kept = new java.util.ArrayList<>();
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View child = vg.getChildAt(i);
+                if (child != null && child != curIcon
+                        && sReplacedOldIcons.contains(child)) {
+                    replaced.add(child);
+                } else if (child != null) {
+                    kept.add(child);
+                }
+            }
+            if (replaced.isEmpty() || kept.isEmpty()) return false;
+            // 先算全部终态 XY，算不出来就走官方原路，不半途改状态
+            Method getState = findMethodSystemUi(stack.getClass(), "getState");
+            if (getState == null) return false;
+            Object state = getState.invoke(stack);
+            if (state == null) return false;
+            Method getXY = findMethodSystemUi(positioner.getClass(),
+                    "getExpandedBubbleXY", int.class, state.getClass());
+            if (getXY == null) return false;
+            java.lang.reflect.Field numField =
+                    state.getClass().getDeclaredField("numberOfBubbles");
+            numField.setAccessible(true);
+            java.lang.reflect.Field selField =
+                    state.getClass().getDeclaredField("selectedIndex");
+            selField.setAccessible(true);
+            int origNum = numField.getInt(state);
+            int origSel = selField.getInt(state);
+            int selAdjusted = origSel;
+            if (origSel >= 0 && origSel < vg.getChildCount()) {
+                int idx = kept.indexOf(vg.getChildAt(origSel));
+                if (idx >= 0) selAdjusted = idx;
+            }
+            java.util.List<float[]> targets = new java.util.ArrayList<>();
+            try {
+                numField.setInt(state, kept.size());
+                selField.setInt(state, selAdjusted);
+                for (int i = 0; i < kept.size(); i++) {
+                    Object xy = getXY.invoke(positioner, i, state);
+                    if (!(xy instanceof android.graphics.PointF)) return false;
+                    android.graphics.PointF p = (android.graphics.PointF) xy;
+                    targets.add(new float[]{p.x, p.y});
+                }
+            } finally {
+                numField.setInt(state, origNum);
+                selField.setInt(state, origSel);
+            }
+            StringBuilder before = new StringBuilder();
+            for (View v : kept) before.append(describeViewScale(v)).append(' ');
+            for (View v : replaced) before.append("replaced=").append(describeViewScale(v)).append(' ');
+            Method cancel = findMethodSystemUi(vg.getClass(),
+                    "cancelAnimationsOnView", View.class);
+            for (int i = 0; i < kept.size(); i++) {
+                View v = kept.get(i);
+                if (cancel != null) {
+                    try { cancel.invoke(vg, v); } catch (Throwable ignored) {}
+                }
+                v.animate().cancel();
+                v.setTranslationX(targets.get(i)[0]);
+                v.setTranslationY(targets.get(i)[1]);
+                v.setScaleX(1f);
+                v.setScaleY(1f);
+                v.setAlpha(1f);
+                v.setVisibility(View.VISIBLE);
+            }
+            for (View old : replaced) {
+                if (cancel != null) {
+                    try { cancel.invoke(vg, old); } catch (Throwable ignored) {}
+                }
+                old.animate().cancel();
+                old.setVisibility(View.INVISIBLE);
+            }
+            StringBuilder after = new StringBuilder();
+            for (View v : kept) after.append(describeViewScale(v)).append(' ');
+            xlog("icon-blink10: settle row childCount=" + vg.getChildCount()
+                    + " kept=" + kept.size() + " replaced=" + replaced.size()
+                    + " cancelled=spring+path via cancelAnimationsOnView"
+                    + " before=[" + before + "] after=[" + after + "]");
+            return true;
+        } catch (Throwable t) {
+            xlog("icon-blink10: settle failed, official path: " + t.getMessage());
+            return false;
+        }
     }
 
     /** icon-blink7：单个 expandedView 的揭示门控状态。 */
