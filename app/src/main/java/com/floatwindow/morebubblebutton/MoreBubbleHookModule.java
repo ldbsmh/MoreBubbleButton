@@ -37,7 +37,7 @@ import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam;
 public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     /** 编译标记：日志里能直接看出跑的是哪一版 */
-    private static final String BUILD_TAG = "v1.74";
+    private static final String BUILD_TAG = "v1.75";
     private Object recentsViewInstance;
     private View bubbleButton;
     /** 第二行模式的容器（null = 跟随原按钮） */
@@ -45,10 +45,13 @@ public class MoreBubbleHookModule extends XposedModule {
     private ClassLoader mLauncherClassLoader;
     /** system_server hook 只装一次（不依赖 isFirstPackage 语义）。 */
     private static final AtomicBoolean sSystemServerHooked = new AtomicBoolean(false);
+    /** 本进程是否 system_server（onPackageLoaded 的 android 分支在每个进程都会来）。 */
+    private static volatile boolean sIsSystemServerProcess;
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
         sInstance = this;
+        sIsSystemServerProcess = param.isSystemServer();
         // 只用来确认模块真的进了进程：logcat -s MoreBubbleModule 之前看不到任何一行，
         // 说明 SystemUI 里要么没加载模块，要么热重载被拒（LSPosed 日志：refused to be hot reloaded）。
         xlog("module loaded: process=" + param.getProcessName()
@@ -68,10 +71,12 @@ public class MoreBubbleHookModule extends XposedModule {
     public void onSystemServerStarting(SystemServerStartingParam param) {
         // 1.73 真机卡死教训：本回调在 system_server 启动最早期，此时同步
         // loadClass/装 hook/取 Context/发广播都可能与启动流程的锁与服务就绪
-        // 顺序相撞。这里只登记 classloader 并延迟到启动基本完成后再装，
-        // 回调本身零阻塞立即返回。
-        xlog("back-collapse: onSystemServerStarting, deferring system_server hooks");
-        scheduleSystemServerHooks(param.getClassLoader());
+        // 顺序相撞。且 1.74 真机实证本回调给的 classloader 是 DexPathList
+        // [directory "."]，loadClass 三个 WM 类全部 ClassNotFound，只产出
+        // hooks=0 的噪声回执。这里什么都不装、不调度，等 android 包加载
+        // 回调带着 services 的 classloader 来再延迟安装（见 onPackageLoaded）。
+        xlog("back-collapse: onSystemServerStarting, waiting for android package"
+                + " classloader to install system_server hooks");
     }
 
     /** 延迟安装 system_server hook（专用线程等待，不占主线程/WM 线程）。 */
@@ -104,11 +109,17 @@ public class MoreBubbleHookModule extends XposedModule {
             ClassLoader cl = param.getDefaultClassLoader();
             hookSystemUi(cl);
         } else if ("android".equals(pkg)) {
-            // system_server：根页面返回贴边收起需要在这里拦截根 Activity 的 finish。
-            // 不用 isFirstPackage 门控：它表示「进程里第一个加载的包」，system_server
-            // 里若有别的包先加载，hook 会永不安装且无任何回执（1.72 真机零 ack 的
-            // 候选断点之一）。改用自有 once 守卫，失败只回执日志，绝不能影响启动。
-            xlog("back-collapse: android package loaded, deferring system_server hooks"
+            // android 包在每个进程都会加载（SystemUI/启动器里也会来，1.74
+            // 真机日志实证），只在 system_server 进程里装 hook；否则会在
+            // SystemUI 进程里重复注册接收器、发 hooks=0 的 ClassNotFound
+            // 噪声回执，与真回执混在一起。进程判定用 onModuleLoaded 的
+            // isSystemServer（PackageLoadedParam 没有这个方法）。
+            // 不用 isFirstPackage 门控：它表示「进程里第一个加载的包」，
+            // system_server 里若有别的包先加载，hook 会永不安装。改用自有
+            // once 守卫，失败只回执日志，绝不能影响启动。
+            if (!sIsSystemServerProcess) return;
+            xlog("back-collapse: android package loaded in system_server,"
+                    + " deferring system_server hooks"
                     + " firstPackage=" + param.isFirstPackage());
             scheduleSystemServerHooks(param.getDefaultClassLoader());
         }
@@ -126,6 +137,11 @@ public class MoreBubbleHookModule extends XposedModule {
      * 安装计数经 ack 回执到 SystemUI（back-collapse-ack: loaded ...），真机可见。
      */
     private void hookSystemServer(ClassLoader cl) {
+        // 类加载器回退：传入的若是 DexPathList["."] 这类空路径加载器
+        // （onSystemServerStarting 给的就是，1.74 真机实证），三个 WM 类
+        // 全 ClassNotFound。依次试传入的、系统类加载器、当前线程上下文
+        // 类加载器，取第一个能加载 ActivityRecord 的。
+        cl = resolveSystemServerClassLoader(cl);
         // 趁还在 system_server 主线程路径先捕获 Context 缓存（ack/接收器要用，
         // ack 与被诊断对象同路，Context 拿不到时 ack 本身发不出）。
         BackCollapseBridge.captureSystemContext();
@@ -143,7 +159,7 @@ public class MoreBubbleHookModule extends XposedModule {
                 backNav++;
             }
         } catch (Throwable t) {
-            errors.append(" startBackNavigation=").append(t);
+            errors.append(" startBackNavigation=").append(t.getClass().getSimpleName());
         }
         try {
             Class<?> pwmCls = cl.loadClass("com.android.server.policy.PhoneWindowManager");
@@ -159,7 +175,7 @@ public class MoreBubbleHookModule extends XposedModule {
                 backKey++;
             }
         } catch (Throwable t) {
-            errors.append(" interceptKeyBeforeDispatching=").append(t);
+            errors.append(" interceptKeyBeforeDispatching=").append(t.getClass().getSimpleName());
         }
         try {
             Class<?> recordCls = cl.loadClass("com.android.server.wm.ActivityRecord");
@@ -184,12 +200,36 @@ public class MoreBubbleHookModule extends XposedModule {
                 finish++;
             }
         } catch (Throwable t) {
-            errors.append(" finishIfPossible=").append(t);
+            errors.append(" finishIfPossible=").append(t.getClass().getSimpleName());
         }
         BackCollapseBridge.noteHooksInstalled("hooks startBackNavigation=" + backNav
                 + " interceptKey=" + backKey + " finishIfPossible=" + finish
                 + (errors.length() > 0 ? " errors:" + errors : ""));
+        if (backNav + backKey + finish == 0) {
+            // 一个都没装上（类加载器不对）：释放 once 守卫，等下一次
+            // android 包回调带正确 classloader 再试，不把失败钉死。
+            sSystemServerHooked.set(false);
+            xlog("back-collapse: no system_server hooks installed,"
+                    + " will retry on next android package callback");
+        }
         BackCollapseBridge.ensureRegisterReceiver();
+    }
+
+    /** 取第一个能加载 ActivityRecord 的类加载器；都不能则原样返回传入的。 */
+    private static ClassLoader resolveSystemServerClassLoader(ClassLoader cl) {
+        ClassLoader[] candidates = {
+                cl,
+                ClassLoader.getSystemClassLoader(),
+                Thread.currentThread().getContextClassLoader(),
+        };
+        for (ClassLoader candidate : candidates) {
+            if (candidate == null) continue;
+            try {
+                candidate.loadClass("com.android.server.wm.ActivityRecord");
+                return candidate;
+            } catch (Throwable ignored) {}
+        }
+        return cl;
     }
 
     private ClassLoader mSystemUiClassLoader;
@@ -1699,66 +1739,97 @@ public class MoreBubbleHookModule extends XposedModule {
     }
 
     /** expandedView 拿不到时的备用收起：经 BubblesManager 反射链到 BubbleController。 */
-    static void collapseViaBubblesManager(Object bubblesManager) {
+    static boolean collapseViaBubblesManager(Object bubblesManager) {
         try {
+            // DEX 实证：BubblesManager.mBubbles 是 Bubbles 接口，实现
+            // BubbleController$BubblesImpl 的 this$0 即 BubbleController，
+            // 其 collapseStack()V 存在且只做 mBubbleData.setExpanded(false)。
             Object bubblesImpl = getFieldSystemUi(bubblesManager, "mBubbles");
             Object controller = bubblesImpl != null ? getFieldSystemUi(bubblesImpl, "this$0") : null;
             Method collapse = controller != null
                     ? findMethodSystemUi(controller.getClass(), "collapseStack") : null;
+            xlog("back-collapse: collapse via BubblesManager chain"
+                    + " bubblesImpl=" + classNameOf(bubblesImpl)
+                    + " controller=" + classNameOf(controller)
+                    + " collapseStack=" + (collapse != null));
             if (collapse != null) {
                 collapse.invoke(controller);
-                xlog("back-collapse: collapse stack invoked via BubblesManager");
-                return;
+                xlog("back-collapse: collapse stack invoked via BubblesManager"
+                        + " (BubbleController.collapseStack)");
+                return true;
             }
-            xlog("back-collapse: collapseStack not found via BubblesManager");
+            return false;
         } catch (Throwable t) {
             xlog("back-collapse: collapse via BubblesManager failed: " + t);
+            return false;
         }
     }
 
-    /** Legacy collapse helper retained for non-button callers. */
-    static void collapseBubbleExpandedView(Object expandedView) {
-        // 收起小窗 = BubbleData.setExpanded(false)：把展开的小窗收回到贴边气泡列表。
-        // BubbleStackView 在 Android 17 并没有直接的 mBubbleController 字段，改为用
-        // expandedView.mStackView.mBubbleData 这个在 smali 里确认存在的字段，直接调
-        // BubbleData.setExpanded(false)（官方收起展开窗的原子操作）。
+    private static String classNameOf(Object o) {
+        return o == null ? "null" : o.getClass().getName();
+    }
+
+    /**
+     * 收起展开窗。主路径走官方 BubbleController.collapseStack()，备用
+     * BubbleData.setExpanded(false)；DEX 实证前者字节码只有后者一句，
+     * 两条等价，区别只在反射链是否通。1.74 真机主路径静默失败走了
+     * 备用、约 0.6 秒后 SystemUI 重启；这里每一步都打日志，失败原因
+     * 不再吞。返回是否已提交收起。
+     */
+    static boolean collapseBubbleExpandedView(Object expandedView) {
         try {
-            // 主路径：经 mTaskViewController.this$0 拿到 BubbleController 后收起（官方收起展开窗）。
+            // DEX 实证字段：BubbleExpandedView.mBubble/mTaskView/mStackView、
+            // Bubble.mBubbleTaskView、BubbleTaskView.taskView、
+            // TaskView.mTaskViewController（接口，气泡实现是
+            // BubbleController$BubbleTaskViewController，this$0 即
+            // BubbleController）、BubbleStackView.mBubbleData。
             Object bubble = getField(expandedView, "mBubble");
             Object bubbleTaskView = bubble != null ? getField(bubble, "mBubbleTaskView") : null;
             Object taskView = bubbleTaskView != null ? getField(bubbleTaskView, "taskView") : null;
-            Object taskViewController = taskView != null ? getField(taskView, "mTaskViewController") : null;
-            Object collapse = null;
-            try {
-                // BubbleController 是 BubbleController$BubbleTaskViewController 的内部类，this$0 即 controller。
-                if (taskViewController != null) {
-                    Object controller = getField(taskViewController, "this$0");
-                    if (controller != null) {
-                        java.lang.reflect.Method m = findMethodSystemUi(controller.getClass(), "collapseStack");
-                        if (m != null) { m.invoke(controller); collapse = m; }
-                    }
-                }
-            } catch (Throwable ignored) { }
+            if (taskView == null) taskView = getField(expandedView, "mTaskView");
+            Object taskViewController = taskView != null
+                    ? getField(taskView, "mTaskViewController") : null;
+            Object controller = taskViewController != null
+                    ? getField(taskViewController, "this$0") : null;
+            Method collapse = controller != null
+                    ? findMethodSystemUi(controller.getClass(), "collapseStack") : null;
+            xlog("back-collapse: collapse chain bubble=" + (bubble != null)
+                    + " bubbleTaskView=" + (bubbleTaskView != null)
+                    + " taskView=" + classNameOf(taskView)
+                    + " taskViewController=" + classNameOf(taskViewController)
+                    + " controller=" + classNameOf(controller)
+                    + " collapseStack=" + (collapse != null));
             if (collapse != null) {
-                Log.i(TAG, "corner action: collapse stack invoked (controller)");
-                return;
+                collapse.invoke(controller);
+                xlog("back-collapse: collapse stack invoked"
+                        + " (BubbleController.collapseStack)");
+                return true;
             }
-            // 备用：expandedView.mStackView.mBubbleData.setExpanded(false)（官方收起展开窗的原子状态）。
+            // 备用：expandedView.mStackView.mBubbleData.setExpanded(false)。
             Object stackView = getField(expandedView, "mStackView");
             Object data = stackView != null ? getField(stackView, "mBubbleData") : null;
-            java.lang.reflect.Method setExpanded = data != null
+            Method setExpanded = data != null
                     ? findMethod(data.getClass(), "setExpanded", boolean.class) : null;
+            xlog("back-collapse: collapse fallback stackView=" + (stackView != null)
+                    + " bubbleData=" + classNameOf(data)
+                    + " setExpanded=" + (setExpanded != null));
             if (setExpanded != null) {
                 setExpanded.invoke(data, false);
-                Log.i(TAG, "corner action: collapse stack invoked (BubbleData.setExpanded(false))");
-                return;
+                xlog("back-collapse: collapse stack invoked"
+                        + " (BubbleData.setExpanded(false))");
+                return true;
             }
-            throw new IllegalStateException("no collapse entry available");
+            xlog("back-collapse: collapse failed: no collapse entry available");
+            return false;
         } catch (Throwable t) {
-            Log.i(TAG, "corner action: collapse stack failed: " + t.getMessage(), t);
+            // InvocationTargetException 的 cause 才是官方代码抛的真异常。
+            Throwable cause = t instanceof java.lang.reflect.InvocationTargetException
+                    && ((java.lang.reflect.InvocationTargetException) t).getCause() != null
+                    ? ((java.lang.reflect.InvocationTargetException) t).getCause() : t;
+            Log.i(TAG, "back-collapse: collapse stack failed: " + cause, cause);
+            return false;
         }
     }
-
 
     /**
      * 同时写 logcat 和 LSPosed 框架日志。

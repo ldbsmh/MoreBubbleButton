@@ -475,6 +475,10 @@ public final class BackCollapseBridge {
     private static volatile Boolean sLastRegisteredEnabled;
     /** 是否收到过任一 system_server ack；收到后取消无 ack 警告。 */
     private static volatile boolean sAckReceived;
+    /** finish 拦截后延迟收起，等预测性返回动画收尾（见 SystemUiReceiver）。 */
+    private static final long COLLAPSE_DELAY_MS = 450L;
+    private static final java.util.Set<Integer> sPendingCollapseTaskIds =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
     private static volatile long sLastPingAt;
     private static volatile long sLastNoAckWarnAt;
     /**
@@ -725,19 +729,48 @@ public final class BackCollapseBridge {
                 return;
             }
             blog("collapse requested taskId=" + taskId + " sender=" + sender);
-            new Handler(Looper.getMainLooper()).post(() -> {
-                Object expandedView = sExpandedViewRef != null ? sExpandedViewRef.get() : null;
-                if (expandedView != null) {
-                    MoreBubbleHookModule.collapseBubbleExpandedView(expandedView);
-                    return;
+            // 延迟收起：1.74 真机 finish 拦截后同帧收起，约 0.6 秒后
+            // SystemUI 重启。finish 时预测性返回动画可能还没收尾
+            // （back noted 到 finish 1895ms，是长按住手势后松手），
+            // 立刻收起会让展开窗移除/TaskView detach 与返回动画的
+            // leash/snapshot 释放相撞。延迟 450ms 等返回动画与
+            // Activity 恢复稳定后再收起；同 taskId 重复请求去重。
+            if (!sPendingCollapseTaskIds.add(taskId)) {
+                blog("collapse deduped taskId=" + taskId);
+                return;
+            }
+            Handler main = new Handler(Looper.getMainLooper());
+            blog("collapse scheduled taskId=" + taskId
+                    + " delayMs=" + COLLAPSE_DELAY_MS + " thread=main");
+            main.postDelayed(() -> {
+                sPendingCollapseTaskIds.remove(taskId);
+                try {
+                    blog("collapse executing taskId=" + taskId
+                            + " mainThread="
+                            + (Looper.myLooper() == Looper.getMainLooper()));
+                    Object expandedView = sExpandedViewRef != null
+                            ? sExpandedViewRef.get() : null;
+                    boolean done = expandedView != null
+                            && MoreBubbleHookModule
+                                    .collapseBubbleExpandedView(expandedView);
+                    if (!done) {
+                        Object manager = sBubblesManagerRef != null
+                                ? sBubblesManagerRef.get() : null;
+                        if (manager != null) {
+                            done = MoreBubbleHookModule
+                                    .collapseViaBubblesManager(manager);
+                        }
+                    }
+                    blog("collapse submitted taskId=" + taskId + " done=" + done);
+                    // 存活判别：收起后 1.2 秒这行还在，说明 SystemUI
+                    // 没在收起动画里死；不在则死在收起后 1.2 秒内。
+                    main.postDelayed(() -> blog(
+                            "collapse survived +1200ms taskId=" + taskId), 1200L);
+                } catch (Throwable t) {
+                    blog("collapse executing failed taskId=" + taskId
+                            + " err=" + t);
                 }
-                Object manager = sBubblesManagerRef != null ? sBubblesManagerRef.get() : null;
-                if (manager != null) {
-                    MoreBubbleHookModule.collapseViaBubblesManager(manager);
-                } else {
-                    blog("collapse failed: no expandedView or BubblesManager");
-                }
-            });
+            }, COLLAPSE_DELAY_MS);
         }
     }
 
