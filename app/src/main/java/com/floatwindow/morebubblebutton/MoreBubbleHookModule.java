@@ -27,20 +27,24 @@ import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam;
 import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam;
+import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam;
 
 public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     /** 编译标记：日志里能直接看出跑的是哪一版 */
-    private static final String BUILD_TAG = "v1.72";
+    private static final String BUILD_TAG = "v1.73";
     private Object recentsViewInstance;
     private View bubbleButton;
     /** 第二行模式的容器（null = 跟随原按钮） */
     private static ViewGroup sSecondRow;
     private ClassLoader mLauncherClassLoader;
+    /** system_server hook 只装一次（不依赖 isFirstPackage 语义）。 */
+    private static final AtomicBoolean sSystemServerHooked = new AtomicBoolean(false);
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
@@ -48,9 +52,24 @@ public class MoreBubbleHookModule extends XposedModule {
         // 只用来确认模块真的进了进程：logcat -s MoreBubbleModule 之前看不到任何一行，
         // 说明 SystemUI 里要么没加载模块，要么热重载被拒（LSPosed 日志：refused to be hot reloaded）。
         xlog("module loaded: process=" + param.getProcessName()
+                + " systemServer=" + param.isSystemServer()
                 + " api=" + getApiVersion() + " build=" + BUILD_TAG);
     }
 
+
+    /**
+     * system_server 入口（libxposed 现代 API）：在 system_server 里这个回调
+     * 替代 onPackageLoaded 的第一阶段，onPackageLoaded("android") 不会来；
+     * 且作用域里 system_server 的虚拟包名是 {@code system} 不是 {@code android}
+     * （android 只覆盖其 :ui 等进程组件）。1.72 两处都错：scope.list 只有
+     * android、只覆写 onPackageLoaded，模块从未进 system_server，零 ack。
+     */
+    @Override
+    public void onSystemServerStarting(SystemServerStartingParam param) {
+        if (!sSystemServerHooked.compareAndSet(false, true)) return;
+        xlog("back-collapse: onSystemServerStarting, installing system_server hooks");
+        hookSystemServer(param.getClassLoader());
+    }
 
     @Override
     public void onPackageLoaded(PackageLoadedParam param) {
@@ -66,8 +85,12 @@ public class MoreBubbleHookModule extends XposedModule {
             hookSystemUi(cl);
         } else if ("android".equals(pkg)) {
             // system_server：根页面返回贴边收起需要在这里拦截根 Activity 的 finish。
-            // 只在首次加载时 hook，失败只回执日志，绝不能影响 system_server 启动。
-            if (!param.isFirstPackage()) return;
+            // 不用 isFirstPackage 门控：它表示「进程里第一个加载的包」，system_server
+            // 里若有别的包先加载，hook 会永不安装且无任何回执（1.72 真机零 ack 的
+            // 候选断点之一）。改用自有 once 守卫，失败只回执日志，绝不能影响启动。
+            if (!sSystemServerHooked.compareAndSet(false, true)) return;
+            xlog("back-collapse: android package loaded, installing system_server hooks"
+                    + " firstPackage=" + param.isFirstPackage());
             hookSystemServer(param.getDefaultClassLoader());
         }
     }
@@ -84,6 +107,9 @@ public class MoreBubbleHookModule extends XposedModule {
      * 安装计数经 ack 回执到 SystemUI（back-collapse-ack: loaded ...），真机可见。
      */
     private void hookSystemServer(ClassLoader cl) {
+        // 趁还在 system_server 主线程路径先捕获 Context 缓存（ack/接收器要用，
+        // ack 与被诊断对象同路，Context 拿不到时 ack 本身发不出）。
+        BackCollapseBridge.captureSystemContext();
         int backNav = 0, backKey = 0, finish = 0;
         StringBuilder errors = new StringBuilder();
         try {
