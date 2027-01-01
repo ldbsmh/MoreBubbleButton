@@ -36,7 +36,6 @@ public class SettingsProvider extends ContentProvider {
         addString(cursor, ModuleSettings.KEY_RADIAL_APPS, prefs.getString(ModuleSettings.KEY_RADIAL_APPS, ""));
         add(cursor, ModuleSettings.KEY_POS_X, prefs.getInt(ModuleSettings.KEY_POS_X, 50));
         add(cursor, ModuleSettings.KEY_POS_Y, prefs.getInt(ModuleSettings.KEY_POS_Y, 50));
-        add(cursor, ModuleSettings.KEY_BACK_COLLAPSE_ENABLED, prefs.getBoolean(ModuleSettings.KEY_BACK_COLLAPSE_ENABLED, false));
         return cursor;
     }
 
